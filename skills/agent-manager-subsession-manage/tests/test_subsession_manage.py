@@ -10,7 +10,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent if HERE.name == "tests" else HERE
-SCRIPT = ROOT / "session_reaper.py"
+SCRIPT = ROOT / "subsession_manage.py"
 FAKE = HERE / "fake_manager.py"
 
 
@@ -27,22 +27,27 @@ class ReaperTest(unittest.TestCase):
         self.env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "PYTHONDONTWRITEBYTECODE": "1",
-            "SESSION_REAPER_MANAGER": str(FAKE),
+            "SUBSESSION_MANAGE_MANAGER": str(FAKE),
             "FAKE_MANAGER_STATE": str(self.state_path),
             "FAKE_MANAGER_CALLS": str(self.calls_path),
-            "SESSION_REAPER_SCHEDULER": str(HERE / "fake_scheduler.py"),
+            "SUBSESSION_MANAGE_SCHEDULER": str(HERE / "fake_scheduler.py"),
             "FAKE_SCHEDULER_CALLS": str(self.scheduler_calls),
         }
         main_session = self.session("main-xxxx", "idle", running=True)
         main_session["name"] = "main-xxxx"
         main_group = self.session("gggggggg", "idle", running=True)
         main_group["group"] = "main"
+        hermes = self.session("hhhhhhhh", "idle", running=True)
+        hermes["tool"] = "hermes"
+        remote = self.session("remote::1111", "idle", running=True)
         self.write_sessions([
             self.session("aaaaaaaa", "idle", running=True),
             self.session("bbbbbbbb", "dead", running=False),
             self.session("cccccccc", "working", running=True),
             main_session,
             main_group,
+            hermes,
+            remote,
             self.session("dddddddd", "finished", running=True),
         ])
 
@@ -50,10 +55,10 @@ class ReaperTest(unittest.TestCase):
         self.temp.cleanup()
 
     @staticmethod
-    def session(session_id, status, running=True):
+    def session(session_id, status, running=True, tool="opencode"):
         return {"id": session_id, "name": "test-" + session_id, "status": status,
                 "running": running, "archived": False, "self": False,
-                "agent_session_id": "agent-" + session_id}
+                "tool": tool, "agent_session_id": "agent-" + session_id}
 
     def write_sessions(self, rows):
         self.state_path.write_text(json.dumps({"sessions": rows}))
@@ -105,6 +110,45 @@ class ReaperTest(unittest.TestCase):
         result = self.add("gggggggg", check=False)
         self.assertEqual(result.returncode, 2)
         self.assertIn("protected", result.stdout)
+
+    def test_hermes_is_refused(self):
+        result = self.add("hhhhhhhh", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("hermes-excluded", result.stdout)
+
+    def test_non_hermes_local_tools_allowed(self):
+        self.write_sessions([
+            self.session("iiiiiiii", "idle", tool="antigravity"),
+            self.session("jjjjjjjj", "idle", tool="copilot"),
+        ])
+        self.add("iiiiiiii")
+        self.add("jjjjjjjj")
+        self.run_reaper("run", "--once", "--max", "2")
+        self.assertEqual([call["session"] for call in self.calls()], ["iiiiiiii", "jjjjjjjj"])
+
+    def test_remote_session_is_refused(self):
+        result = self.add("remote::1111", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("remote-session", result.stdout)
+
+    def test_main_id_stays_protected_after_rename(self):
+        result = self.add("main-xxxx", check=False)
+        self.assertEqual(result.returncode, 2)
+        renamed = self.session("main-xxxx", "idle", running=True)
+        renamed["name"] = "renamed-session"
+        self.write_sessions([renamed])
+        result = self.add("main-xxxx", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("main-session", result.stdout)
+
+    def test_explicit_protect_blocks_worker(self):
+        self.add("aaaaaaaa")
+        self.run_reaper("protect", "--session", "aaaaaaaa", "--reason", "user-main")
+        self.run_reaper("run", "--once")
+        self.assertEqual(self.calls(), [])
+        out = json.loads(self.run_reaper("list", "--json").stdout)
+        self.assertEqual(out[0]["state"], "refused")
+        self.assertIn("user-main", out[0]["last_error"])
 
     def test_unknown_is_refused(self):
         result = self.add("ffffffff", check=False)

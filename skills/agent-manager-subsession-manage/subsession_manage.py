@@ -23,11 +23,11 @@ import uuid
 from pathlib import Path
 
 DEFAULT_DB = Path(os.environ.get(
-    "SESSION_REAPER_DB",
-    "~/.local/state/agent-manager/session-reaper/requests.db",
+    "SUBSESSION_MANAGE_DB",
+    "~/.local/state/agent-manager/agent-manager-subsession-manage/requests.db",
 )).expanduser()
-DEFAULT_MANAGER = os.environ.get("SESSION_REAPER_MANAGER", "~/.local/bin/agent-manager")
-DEFAULT_SCHEDULER = os.environ.get("SESSION_REAPER_SCHEDULER", "systemd-run")
+DEFAULT_MANAGER = os.environ.get("SUBSESSION_MANAGE_MANAGER", "~/.local/bin/agent-manager")
+DEFAULT_SCHEDULER = os.environ.get("SUBSESSION_MANAGE_SCHEDULER", "systemd-run")
 MAIN_PREFIX = "main"
 
 
@@ -80,6 +80,11 @@ def connect(path: Path) -> sqlite3.Connection:
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS protected (
+            session_id TEXT PRIMARY KEY,
+            reason TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
         """
     )
     return con
@@ -87,13 +92,14 @@ def connect(path: Path) -> sqlite3.Connection:
 
 def log_line(con: sqlite3.Connection, event: str, **fields: object) -> None:
     row = {"event": event, "at": iso(now()), **fields}
-    path = Path(con.execute("PRAGMA database_list").fetchone()[2]).parent / "reaper.log"
+    path = Path(con.execute("PRAGMA database_list").fetchone()[2]).parent / "subsession.log"
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
     os.chmod(path, 0o600)
 
 
 def manager_sessions(manager: str) -> list[dict]:
+    manager = str(Path(manager).expanduser())
     result = subprocess.run(
         [manager, "sessions", "--json"],
         capture_output=True, text=True, timeout=20,
@@ -116,10 +122,17 @@ def find_session(rows: list[dict], session_id: str) -> dict | None:
     return None
 
 
-def protected(row: dict) -> str | None:
+def static_protected(row: dict) -> str | None:
+    """Protections that do not depend on mutable local state."""
+    tool = str(row.get("tool") or "").lower()
+    name = str(row.get("name") or "")
+    if "hermes" in tool or "hermes" in name.lower():
+        return "hermes-excluded"
+    session_id = str(row.get("id") or "")
+    if "::" in session_id or row.get("host"):
+        return "remote-session"
     if row.get("self"):
         return "self"
-    name = str(row.get("name") or "")
     if row.get("group") == "main":
         return "main-group"
     if name == MAIN_PREFIX or name.startswith(MAIN_PREFIX + "-"):
@@ -127,10 +140,31 @@ def protected(row: dict) -> str | None:
     return None
 
 
+def protected_reason(con: sqlite3.Connection, row: dict) -> str | None:
+    reason = static_protected(row)
+    if reason:
+        return reason
+    stored = con.execute(
+        "SELECT reason FROM protected WHERE session_id = ?",
+        (str(row.get("id") or ""),),
+    ).fetchone()
+    return "protected:" + stored["reason"] if stored else None
+
+
+def refresh_protected(con: sqlite3.Connection, rows: list[dict]) -> None:
+    """Persist automatically detected main/self IDs so a later rename cannot evade them."""
+    for row in rows:
+        reason = static_protected(row)
+        if reason in {"self", "main-session", "main-group"}:
+            con.execute(
+                "INSERT OR IGNORE INTO protected(session_id, reason, created_at) VALUES (?, ?, ?)",
+                (str(row.get("id") or ""), reason, now()),
+            )
+    con.commit()
+
+
 def eligible(row: dict, allow_starting: bool) -> tuple[bool, str]:
     status = str(row.get("status") or "unknown")
-    if protected(row):
-        return False, "protected:" + str(protected(row))
     if status == "working":
         return False, "working"
     if status == "starting" and not allow_starting:
@@ -144,11 +178,18 @@ def eligible(row: dict, allow_starting: bool) -> tuple[bool, str]:
 
 def add_request(con: sqlite3.Connection, args: argparse.Namespace) -> int:
     rows = manager_sessions(args.manager)
+    refresh_protected(con, rows)
     row = find_session(rows, args.session)
     if row is None:
         jprint({"ok": False, "error": "unknown-session", "session": args.session})
         return 2
-    reason = protected(row)
+    reason = protected_reason(con, row)
+    if reason == "hermes-excluded":
+        jprint({"ok": False, "error": "hermes-excluded", "session": args.session})
+        return 2
+    if reason == "remote-session":
+        jprint({"ok": False, "error": "remote-session", "session": args.session})
+        return 2
     if reason:
         jprint({"ok": False, "error": "protected", "detail": reason, "session": args.session})
         return 2
@@ -215,7 +256,28 @@ def cancel_request(con: sqlite3.Connection, args: argparse.Namespace) -> int:
     return 0 if cur.rowcount else 2
 
 
+def protect_request(con: sqlite3.Connection, args: argparse.Namespace, remove: bool = False) -> int:
+    session_id = args.session.strip()
+    if not session_id:
+        jprint({"ok": False, "error": "empty-session"})
+        return 2
+    if remove:
+        cur = con.execute("DELETE FROM protected WHERE session_id = ?", (session_id,))
+    else:
+        con.execute(
+            "INSERT INTO protected(session_id, reason, created_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET reason=excluded.reason",
+            (session_id, args.reason, now()),
+        )
+        cur = True
+    con.commit()
+    jprint({"ok": True, "session": session_id, "protected": not remove,
+            "removed": bool(cur.rowcount) if remove else None})
+    return 0
+
+
 def manager_kill(manager: str, session_id: str, timeout: int = 20) -> tuple[bool, str]:
+    manager = str(Path(manager).expanduser())
     result = subprocess.run(
         [manager, "kill", session_id, "--json"],
         capture_output=True, text=True, timeout=timeout,
@@ -227,6 +289,7 @@ def manager_kill(manager: str, session_id: str, timeout: int = 20) -> tuple[bool
 
 
 def manager_archive(manager: str, session_id: str) -> tuple[bool, str]:
+    manager = str(Path(manager).expanduser())
     result = subprocess.run(
         [manager, "archive", session_id, "--json"],
         capture_output=True, text=True, timeout=20,
@@ -236,7 +299,7 @@ def manager_archive(manager: str, session_id: str) -> tuple[bool, str]:
 
 
 def schedule_run(script: str, args: argparse.Namespace, delay: int) -> tuple[bool, str]:
-    unit = "session-reaper-" + uuid.uuid4().hex[:12]
+    unit = "agent-manager-subsession-manage-" + uuid.uuid4().hex[:12]
     command = [
         args.scheduler, "--user", "--collect", f"--unit={unit}",
         "--timer-property=AccuracySec=1s",
@@ -279,6 +342,13 @@ def process_request(con: sqlite3.Connection, args: argparse.Namespace,
         con.commit()
         log_line(con, "refused", request=request["id"], session=session_id, detail="identity-changed")
         return "identity-changed"
+    reason = protected_reason(con, row)
+    if reason:
+        con.execute("UPDATE requests SET state='refused', last_error=?, updated_at=? WHERE id=?",
+                    (reason, now(), request["id"]))
+        con.commit()
+        log_line(con, "refused", request=request["id"], session=session_id, detail=reason)
+        return "refused:" + reason
     ok, detail = eligible(row, bool(request["allow_starting"]))
     if not ok:
         # Working/starting/protected sessions are rechecked later, never killed now.
@@ -384,6 +454,7 @@ def run_once(con: sqlite3.Connection, script: str, args: argparse.Namespace) -> 
             if args.schedule_next:
                 schedule_run(script, args, args.interval)
             return 2
+        refresh_protected(con, sessions)
         results = []
         for request in rows:
             results.append({"request": request["id"], "session": request["session_id"],
@@ -423,6 +494,13 @@ def main() -> int:
     cancel = sub.add_parser("cancel", help="cancel a pending request")
     cancel.add_argument("--session", required=True)
 
+    protect = sub.add_parser("protect", help="permanently protect a session ID")
+    protect.add_argument("--session", required=True)
+    protect.add_argument("--reason", default="explicit")
+
+    unprotect = sub.add_parser("unprotect", help="remove an explicit protection")
+    unprotect.add_argument("--session", required=True)
+
     run = sub.add_parser("run", help="process pending requests once")
     run.add_argument("--once", action="store_true", help="process once and exit")
     run.add_argument("--dry-run", action="store_true")
@@ -449,6 +527,10 @@ def main() -> int:
             return list_requests(con, args)
         if args.command == "cancel":
             return cancel_request(con, args)
+        if args.command == "protect":
+            return protect_request(con, args)
+        if args.command == "unprotect":
+            return protect_request(con, args, remove=True)
         if args.command == "run":
             return run_once(con, str(Path(__file__).resolve()), args)
         if args.command == "arm":

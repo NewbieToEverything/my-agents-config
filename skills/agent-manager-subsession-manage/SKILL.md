@@ -1,16 +1,18 @@
 ---
-name: session-reaper
-description: 安全清理 Agent Manager 会话：主 Agent 只标记精确 session，后台一次性 worker 用官方 kill 终止单个进程，保护 main/working/self，队列清空后自动停止调度。
+name: agent-manager-subsession-manage
+description: 清理本机 Agent Manager 子会话（Hermes 除外）：主 Agent 只标记精确 session，后台一次性 worker 用官方 kill 终止单个进程，保护主会话/working/self，队列清空后自动停止调度。
 ---
 
 # 会话清理
 
-用于用户明确要求清理、终止或回收 Agent Manager 会话时。目标是杀掉单个会话进程，释放内存和可用实例，不杀 tmux server、不按进程名匹配、不影响正在工作的会话。
+用于用户明确要求清理、终止或回收**本机** Agent Manager 子会话时。Hermes 会话不在本技能范围；远程 Manager、Windows Manager 和 `host::id` 也不处理。目标是杀掉单个会话进程，释放内存和可用实例，不杀 tmux server、不按进程名匹配、不影响正在工作的会话。
 
 ## 不可违反
 
+- 只处理本机 session；`tool=hermes` 直接拒绝，`host::id` 或带 `host` 字段的远程会话直接拒绝。
 - 只用精确的 `session_id`；worker 还会核对请求里保存的 `agent_session_id`，变化就拒绝。
-- 永不处理 `group=main`、名称以 `main-` 开头的会话，或 `self=true` 的当前会话。
+- 永不处理 `group=main`、名称以 `main`/`main-` 开头的会话，或 `self=true` 的当前会话。
+- 自动发现的主会话 ID 会写入 `protected` 表；即使之后改名，仍按 ID 保护。主会话改名前应显式执行 `protect`。
 - `status=working` 永不自动终止；`status=starting` 只有请求显式带 `--allow-starting`（用于确认卡死的启动）才允许。
 - 只调用官方 `agent-manager kill <id>`。禁止 `ps | awk | kill`、`pkill`、`killall`、`tmux kill-server`，也不要直接杀 tmux server 或 wrapper。
 - 默认先 `run --once --dry-run`，确认目标和状态后再实际执行。
@@ -22,15 +24,15 @@ description: 安全清理 Agent Manager 会话：主 Agent 只标记精确 sessi
 技能目录：
 
 ```sh
-SKILL="$HOME/projects/my-agents-config/skills/session-reaper"
-DB="$HOME/.local/state/agent-manager/session-reaper/requests.db"
+SKILL="$HOME/projects/my-agents-config/skills/agent-manager-subsession-manage"
+DB="$HOME/.local/state/agent-manager/agent-manager-subsession-manage/requests.db"
 ```
 
 1. 查看当前会话：`agent-manager sessions --json`。只挑用户明确同意的对象，记录 `id`、`name`、`status`、`running`、`agent_session_id`、`group`。
 2. 添加请求：
 
 ```sh
-python3 "$SKILL/session_reaper.py" --db "$DB" add \
+python3 "$SKILL/subsession_manage.py" --db "$DB" add \
   --session <session-id> --reason "用户同意清理" --requested-by main-opencode
 ```
 
@@ -39,14 +41,14 @@ python3 "$SKILL/session_reaper.py" --db "$DB" add \
 3. 查看并演练：
 
 ```sh
-python3 "$SKILL/session_reaper.py" --db "$DB" list --json
-python3 "$SKILL/session_reaper.py" --db "$DB" run --once --dry-run
+python3 "$SKILL/subsession_manage.py" --db "$DB" list --json
+python3 "$SKILL/subsession_manage.py" --db "$DB" run --once --dry-run
 ```
 
 4. 启动一次性后台调度：
 
 ```sh
-python3 "$SKILL/session_reaper.py" --db "$DB" arm \
+python3 "$SKILL/subsession_manage.py" --db "$DB" arm \
   --delay 10 --interval 30 --retry-delay 60
 ```
 
@@ -55,16 +57,29 @@ python3 "$SKILL/session_reaper.py" --db "$DB" arm \
 5. 查看结果：
 
 ```sh
-python3 "$SKILL/session_reaper.py" --db "$DB" list --json
-systemctl --user list-units --all 'session-reaper-*'
+python3 "$SKILL/subsession_manage.py" --db "$DB" list --json
+systemctl --user list-units --all 'agent-manager-subsession-manage-*'
 ```
 
-队列为空时上面应没有单元残留。日志在数据库同目录的 `reaper.log`，只记录请求、动作和结果，不记录 prompt 或屏幕内容。
+队列为空时上面应没有单元残留。日志在数据库同目录的 `subsession.log`，只记录请求、动作和结果，不记录 prompt 或屏幕内容。
 
 取消请求：
 
 ```sh
-python3 "$SKILL/session_reaper.py" --db "$DB" cancel --session <session-id>
+python3 "$SKILL/subsession_manage.py" --db "$DB" cancel --session <session-id>
+```
+
+主会话改名前，先显式保护它的 ID（自动发现的主会话 ID 也会持久化）：
+
+```sh
+python3 "$SKILL/subsession_manage.py" --db "$DB" protect \
+  --session <main-session-id> --reason main
+```
+
+取消保护：
+
+```sh
+python3 "$SKILL/subsession_manage.py" --db "$DB" unprotect --session <session-id>
 ```
 
 ## 调度语义
@@ -78,7 +93,7 @@ python3 "$SKILL/session_reaper.py" --db "$DB" cancel --session <session-id>
 
 ```sh
 cd "$SKILL"
-python3 tests/test_session_reaper.py
+python3 tests/test_subsession_manage.py
 ```
 
 测试覆盖：精确 ID、main/working/starting 保护、dry-run、过期、重复请求、取消、每次上限、单实例锁、identity 变化、kill 后 archive、只在有 pending 时调度。
