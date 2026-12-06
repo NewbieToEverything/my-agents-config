@@ -20,6 +20,42 @@ description: 管理本机 Agent Manager 子会话（Hermes 除外）：按精确
 - `kill` 保留会话行供 revive；从活动列表移除应使用独立的 `archive` 动作（官方 `agent-manager archive <id>`），不要默认把 kill 和 archive 绑定，也不要用 kill 代替归档。
 - `archive` 只接受 `finished`/`dead` 且非主会话/非 self/非 Hermes/非远程的精确 session；不 kill、不处理 working/starting、不归档无关会话。
 
+## 状态与命令（唯一维护入口）
+
+所有 Agent Manager 子会话操作先读状态：
+
+```sh
+agent-manager sessions --json
+```
+
+| 状态 | kill | archive | 说明 |
+|---|---|---|---|
+| `finished` / `dead` | 可省略 | 允许 | 计划收尾默认走 archive；不先 kill |
+| `idle` | 允许（需用户明确同意） | 拒绝 | 进程可能仍存活；归档只针对已完成 |
+| `working` / `starting` / `waiting` | 拒绝 | 拒绝 | 不打断活动任务；`starting` 只有卡死时可用 kill 的 `--allow-starting` |
+| `main` / `main-*` / `self` | 拒绝 | 拒绝 | 主会话永远保留 |
+| Hermes / 远程 `host::id` | 拒绝 | 拒绝 | 不在本 skill 范围 |
+| `protected` 表中 | 拒绝 | 拒绝 | 显式保护优先 |
+
+计划收尾归档（除主会话外的本轮子会话）：
+
+```sh
+python3 "$SKILL/subsession_manage.py" --db "$DB" archive \
+  --session <child-id-1> --session <child-id-2>
+```
+
+底层命令是 `agent-manager archive <id>`；需要恢复时由用户显式执行 `agent-manager archive <id> --restore`。归档不会先 kill，也不会把 `working` 会话强制结束。
+
+需要释放内存但仍保留会话时，才走终止队列：
+
+```sh
+python3 "$SKILL/subsession_manage.py" --db "$DB" add --session <id> --reason "..."
+python3 "$SKILL/subsession_manage.py" --db "$DB" run --once --dry-run
+python3 "$SKILL/subsession_manage.py" --db "$DB" arm --delay 10 --interval 30 --retry-delay 60
+```
+
+具体保护/一次性调度细节见下文；项目/AGENTS 只规定“何时终止或归档”，命令以本节为准。
+
 ## 流程
 
 技能目录：
