@@ -18,6 +18,7 @@
 - 自定义全局 skill 的源文件必须放在 `~/projects/my-agents-config/skills`；共享入口使用 `~/.agents/skills` 软链接，平台专用技能只接入对应平台
 - 本机 Agent Manager 会话（Hermes 除外）的终止、回收和计划收尾归档必须使用全局 `agent-manager-subsession-manage` skill；具体命令、状态判断和错误处理以该 skill 的 `SKILL.md` 为准。不得用 `pkill`、`ps | awk | kill`、`tmux kill-server`，不得终止主会话/当前会话/`working`
 - 使用已配置 RTK 的执行工具时，输出会被压缩；关键结果不完整时，用原始输出或退出码核实
+- **Windows 设备优先使用高版本 PowerShell**：执行命令或脚本时优先使用已安装的最高稳定版 `pwsh`（7.x 优先于 Windows PowerShell 5.1），先核实实际版本；需要 STA/UI 时使用 `pwsh -STA`。仅在脚本明确要求 5.1 或高版本不可用时回退。脚本入口应检测可用版本，不硬编码 `powershell.exe`；不得为满足偏好擅自安装或升级 PowerShell，安装/升级须先征得用户同意。
 - 调研中，关键文献无法获取全文时，告知用户并提供 DOI 或可核实的标识/链接；不得仅凭摘要判断，也不得隐瞒该缺口。暂停依赖该全文的判断，其他独立调研可继续
 - 修改已有 Word、Excel、PPT 文档前，先另存一个工作副本，后续只修改该副本，已有副本时不随意创建新版本
 
