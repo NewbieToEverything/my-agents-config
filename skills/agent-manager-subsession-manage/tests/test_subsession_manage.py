@@ -276,6 +276,33 @@ class ReaperTest(unittest.TestCase):
         self.assertTrue(payload["scheduled"])
         self.assertTrue(self.scheduler_calls.exists())
 
+    def test_archive_finished_without_kill(self):
+        self.run_reaper("archive", "--session", "bbbbbbbb")
+        self.assertEqual(self.calls(), [{"command": "archive", "session": "bbbbbbbb"}])
+        state = json.loads(self.state_path.read_text())
+        self.assertTrue(next(x for x in state["sessions"] if x["id"] == "bbbbbbbb")["archived"])
+
+    def test_archive_multiple_finished(self):
+        self.run_reaper("archive", "--session", "bbbbbbbb", "--session", "dddddddd")
+        self.assertEqual([c["command"] for c in self.calls()], ["archive", "archive"])
+        self.assertEqual([c["session"] for c in self.calls()], ["bbbbbbbb", "dddddddd"])
+
+    def test_archive_refuses_main_and_working(self):
+        result = self.run_reaper("archive", "--session", "main-xxxx", check=False)
+        self.assertEqual(result.returncode, 2)
+        result = self.run_reaper("archive", "--session", "cccccccc", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.calls(), [])
+
+    def test_archive_already_archived_is_skipped(self):
+        state = json.loads(self.state_path.read_text())
+        next(x for x in state["sessions"] if x["id"] == "bbbbbbbb")["archived"] = True
+        self.state_path.write_text(json.dumps(state))
+        result = self.run_reaper("archive", "--session", "bbbbbbbb")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("already-archived", result.stdout)
+        self.assertEqual(self.calls(), [])
+
     def test_arm_empty_queue_does_not_schedule(self):
         result = self.run_reaper("arm")
         payload = json.loads(result.stdout)

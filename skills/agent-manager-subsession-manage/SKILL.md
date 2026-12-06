@@ -1,6 +1,6 @@
 ---
 name: agent-manager-subsession-manage
-description: 清理本机 Agent Manager 子会话（Hermes 除外）：主 Agent 只标记精确 session，后台一次性 worker 用官方 kill 终止单个进程，保护主会话/working/self，队列清空后自动停止调度。
+description: 管理本机 Agent Manager 子会话（Hermes 除外）：按精确 session 终止或归档已完成的子会话，保护主会话/working/self，计划收尾可直接归档；一次性 worker 队列清空后自动停止调度。
 ---
 
 # 会话清理
@@ -17,7 +17,8 @@ description: 清理本机 Agent Manager 子会话（Hermes 除外）：主 Agent
 - 只调用官方 `agent-manager kill <id>`。禁止 `ps | awk | kill`、`pkill`、`killall`、`tmux kill-server`，也不要直接杀 tmux server 或 wrapper。
 - 默认先 `run --once --dry-run`，确认目标和状态后再实际执行。
 - 一次最多处理 3 个；请求默认 15 分钟过期；失败按退避重试，6 次后标 failed。worker 有单实例锁。
-- `kill` 保留会话行供 revive；需要从活动列表移除时再加 `--archive`，不要默认归档。
+- `kill` 保留会话行供 revive；从活动列表移除应使用独立的 `archive` 动作（官方 `agent-manager archive <id>`），不要默认把 kill 和 archive 绑定，也不要用 kill 代替归档。
+- `archive` 只接受 `finished`/`dead` 且非主会话/非 self/非 Hermes/非远程的精确 session；不 kill、不处理 working/starting、不归档无关会话。
 
 ## 流程
 
@@ -81,6 +82,20 @@ python3 "$SKILL/subsession_manage.py" --db "$DB" protect \
 ```sh
 python3 "$SKILL/subsession_manage.py" --db "$DB" unprotect --session <session-id>
 ```
+
+## 计划收尾归档
+
+每个完整计划验收后，除主会话外归档本轮所有子会话。先用 `agent-manager sessions --json` 确认它们的状态和 ID，再显式列出：
+
+```sh
+python3 "$SKILL/subsession_manage.py" --db "$DB" archive \
+  --session <child-id-1> --session <child-id-2>
+```
+
+- 只归档 `finished`/`dead` 的子会话；`working`/`starting`/`waiting` 拒绝，保持原状。
+- 永不归档 main/main-*/self、Hermes、远程 `host::id`、显式 `protected` 会话，也不归档不属于本计划的会话。
+- 该动作只调用官方 `agent-manager archive <id>`，不会先 kill；归档后会话仍可由 Agent Manager restore/revive。
+- 返回值逐项列出 ok/error；不要用 `pkill`、按名称匹配或直接操作 Manager 状态库。
 
 ## 调度语义
 

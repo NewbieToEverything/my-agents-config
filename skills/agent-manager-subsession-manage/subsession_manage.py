@@ -298,6 +298,38 @@ def manager_archive(manager: str, session_id: str) -> tuple[bool, str]:
     return result.returncode == 0, output[-1000:]
 
 
+def archive_sessions(con: sqlite3.Connection, args: argparse.Namespace) -> int:
+    """Archive explicitly listed finished child sessions; never kill, never main."""
+    try:
+        sessions = manager_sessions(args.manager)
+    except Exception as error:  # noqa: BLE001
+        jprint({"ok": False, "error": "manager-unavailable", "detail": str(error)})
+        return 2
+    refresh_protected(con, sessions)
+    results = []
+    for session_id in args.session:
+        row = find_session(sessions, session_id)
+        if row is None:
+            results.append({"session": session_id, "ok": False, "error": "unknown-session"})
+            continue
+        if row.get("archived"):
+            results.append({"session": session_id, "ok": True, "skipped": "already-archived"})
+            continue
+        reason = protected_reason(con, row)
+        if reason:
+            results.append({"session": session_id, "ok": False, "error": "protected", "detail": reason})
+            continue
+        status = str(row.get("status") or "")
+        if status not in {"finished", "dead"}:
+            results.append({"session": session_id, "ok": False, "error": "not-finished", "status": status})
+            continue
+        ok, detail = manager_archive(args.manager, session_id)
+        results.append({"session": session_id, "ok": ok, "detail": detail})
+        log_line(con, "archive", session=session_id, ok=ok)
+    jprint({"ok": all(item["ok"] for item in results), "results": results})
+    return 0 if all(item["ok"] for item in results) else 2
+
+
 def schedule_run(script: str, args: argparse.Namespace, delay: int) -> tuple[bool, str]:
     unit = "agent-manager-subsession-manage-" + uuid.uuid4().hex[:12]
     command = [
@@ -494,6 +526,10 @@ def main() -> int:
     cancel = sub.add_parser("cancel", help="cancel a pending request")
     cancel.add_argument("--session", required=True)
 
+    archive = sub.add_parser("archive", help="archive explicitly listed finished child sessions")
+    archive.add_argument("--session", action="append", required=True,
+                         help="finished/dead session ID; repeat for multiple sessions")
+
     protect = sub.add_parser("protect", help="permanently protect a session ID")
     protect.add_argument("--session", required=True)
     protect.add_argument("--reason", default="explicit")
@@ -527,6 +563,8 @@ def main() -> int:
             return list_requests(con, args)
         if args.command == "cancel":
             return cancel_request(con, args)
+        if args.command == "archive":
+            return archive_sessions(con, args)
         if args.command == "protect":
             return protect_request(con, args)
         if args.command == "unprotect":

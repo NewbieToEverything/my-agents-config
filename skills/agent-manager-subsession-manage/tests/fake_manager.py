@@ -25,6 +25,8 @@ if command in {"kill", "archive"}:
     if command == "kill":
         row["running"] = False
         row["status"] = "dead"
+    else:
+        row["archived"] = True
     state_path.write_text(json.dumps(state))
     print(json.dumps(row))
     raise SystemExit(0)
