@@ -1,0 +1,96 @@
+---
+name: session-reaper
+description: 安全清理 Agent Manager 会话：主 Agent 只标记精确 session，后台一次性 worker 用官方 kill 终止单个进程，保护 main/working/self，队列清空后自动停止调度。
+---
+
+# 会话清理
+
+用于用户明确要求清理、终止或回收 Agent Manager 会话时。目标是杀掉单个会话进程，释放内存和可用实例，不杀 tmux server、不按进程名匹配、不影响正在工作的会话。
+
+## 不可违反
+
+- 只用精确的 `session_id`；worker 还会核对请求里保存的 `agent_session_id`，变化就拒绝。
+- 永不处理 `group=main`、名称以 `main-` 开头的会话，或 `self=true` 的当前会话。
+- `status=working` 永不自动终止；`status=starting` 只有请求显式带 `--allow-starting`（用于确认卡死的启动）才允许。
+- 只调用官方 `agent-manager kill <id>`。禁止 `ps | awk | kill`、`pkill`、`killall`、`tmux kill-server`，也不要直接杀 tmux server 或 wrapper。
+- 默认先 `run --once --dry-run`，确认目标和状态后再实际执行。
+- 一次最多处理 3 个；请求默认 15 分钟过期；失败按退避重试，6 次后标 failed。worker 有单实例锁。
+- `kill` 保留会话行供 revive；需要从活动列表移除时再加 `--archive`，不要默认归档。
+
+## 流程
+
+技能目录：
+
+```sh
+SKILL="$HOME/projects/my-agents-config/skills/session-reaper"
+DB="$HOME/.local/state/agent-manager/session-reaper/requests.db"
+```
+
+1. 查看当前会话：`agent-manager sessions --json`。只挑用户明确同意的对象，记录 `id`、`name`、`status`、`running`、`agent_session_id`、`group`。
+2. 添加请求：
+
+```sh
+python3 "$SKILL/session_reaper.py" --db "$DB" add \
+  --session <session-id> --reason "用户同意清理" --requested-by main-opencode
+```
+
+卡在 `starting` 且已确认无用时，才加 `--allow-starting`。不要在 `working` 时添加。
+
+3. 查看并演练：
+
+```sh
+python3 "$SKILL/session_reaper.py" --db "$DB" list --json
+python3 "$SKILL/session_reaper.py" --db "$DB" run --once --dry-run
+```
+
+4. 启动一次性后台调度：
+
+```sh
+python3 "$SKILL/session_reaper.py" --db "$DB" arm \
+  --delay 10 --interval 30 --retry-delay 60
+```
+
+`arm` 通过 `systemd-run --user` 创建一个一次性的 transient timer。worker 只在还有待处理请求时再排下一次；队列清空后不再排任何 timer 或 service。没有常驻 cron，也没有 `while true`。
+
+5. 查看结果：
+
+```sh
+python3 "$SKILL/session_reaper.py" --db "$DB" list --json
+systemctl --user list-units --all 'session-reaper-*'
+```
+
+队列为空时上面应没有单元残留。日志在数据库同目录的 `reaper.log`，只记录请求、动作和结果，不记录 prompt 或屏幕内容。
+
+取消请求：
+
+```sh
+python3 "$SKILL/session_reaper.py" --db "$DB" cancel --session <session-id>
+```
+
+## 调度语义
+
+- `arm` 只排一次；worker 处理完一批后，如果 `pending>0`，再排下一次；`pending=0` 立即退出。
+- 请求过期或状态变成 `working` 时不会被强杀；`working` 会延后重试，直到过期或达到失败上限。
+- `systemd-run` 不可用时只允许手动 `run --once`。不要用 `while true`、用户 crontab 或永久 timer 替代。
+- 这是单机 Agent Manager 工具；不要把它扩展到远程 Manager 或 ClipBridge 设备，除非另做隔离和授权。
+
+## 测试
+
+```sh
+cd "$SKILL"
+python3 tests/test_session_reaper.py
+```
+
+测试覆盖：精确 ID、main/working/starting 保护、dry-run、过期、重复请求、取消、每次上限、单实例锁、identity 变化、kill 后 archive、只在有 pending 时调度。
+
+隔离集成验证（可选，需已有 `agent-manager` 二进制）：
+
+- 在 `/tmp` 启动独立 `HOME`/`XDG_CONFIG_HOME`/`TMUX_TMPDIR` 的 Manager，创建两个测试会话。
+- 只标记其中一个，worker 只终止该会话；另一个会话和 Manager tmux server 存活。
+- 已实测：官方 `kill` 只终止目标进程，不杀 server。
+
+## 边界
+
+- 这是“主 Agent 判断 + 精确执行”的工具，不自动扫描所有 idle 会话，也不替用户决定。不要因为“看起来空闲”就批量添加。
+- 生产 Manager 的首次使用应先 dry-run；需要用户明确同意后才能真正 kill。
+- 它不是内存监控器；如果会话数量持续增长，还要从 Agent Manager 实例上限、会话创建策略和硬隔离层解决。
