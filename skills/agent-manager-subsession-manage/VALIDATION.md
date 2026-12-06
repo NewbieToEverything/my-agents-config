@@ -9,9 +9,9 @@ cd ~/projects/my-agents-config/skills/agent-manager-subsession-manage
 python3 tests/test_subsession_manage.py
 ```
 
-结果：**29 tests OK**。
+结果：**32 tests OK**。
 
-覆盖：精确 session ID、`main`/`main-`/`self` 保护、主会话改名后仍按持久化 ID 保护、显式 `protect`/`unprotect`、Hermes 拒绝、远程 `host::id` 拒绝、antigravity/copilot 等非 Hermes 本机工具允许、`working` 拒绝、`starting` 需显式允许、dry-run、过期、重复请求、取消、每次最多 3 个、单实例锁、`agent_session_id` 变化拒绝、kill 后 archive、独立 archive（finished/dead、批量、main/working 拒绝、已归档跳过）、空队列不调度、有 pending 时调度。
+覆盖：精确 session ID、`main`/`main-`/`self` 保护、主会话改名后仍按持久化 ID 保护、显式 `protect`/`unprotect`、Hermes 拒绝、远程 `host::id` 拒绝、antigravity/copilot 等非 Hermes 本机工具允许、`working` 拒绝、`starting` 需显式允许、dry-run、过期、重复请求、取消、每次最多 3 个、单实例锁、`agent_session_id` 变化拒绝、kill 后 archive、独立 archive（finished/dead、idle/running 需 --kill-if-running、批量、main/working 拒绝、已归档跳过）、空队列不调度、有 pending 时调度。
 
 ## 隔离集成测试
 

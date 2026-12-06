@@ -43,6 +43,7 @@ class ReaperTest(unittest.TestCase):
         self.write_sessions([
             self.session("aaaaaaaa", "idle", running=True),
             self.session("bbbbbbbb", "dead", running=False),
+            self.session("dead0001", "dead", running=False),
             self.session("cccccccc", "working", running=True),
             main_session,
             main_group,
@@ -282,10 +283,31 @@ class ReaperTest(unittest.TestCase):
         state = json.loads(self.state_path.read_text())
         self.assertTrue(next(x for x in state["sessions"] if x["id"] == "bbbbbbbb")["archived"])
 
+    def test_archive_idle_requires_kill_if_running(self):
+        result = self.run_reaper("archive", "--session", "aaaaaaaa", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.calls(), [])
+        result = self.run_reaper("archive", "--session", "aaaaaaaa", "--kill-if-running")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual([c["command"] for c in self.calls()], ["kill", "archive"])
+
+    def test_archive_running_finished_requires_kill_if_running(self):
+        result = self.run_reaper("archive", "--session", "dddddddd", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.calls(), [])
+        result = self.run_reaper("archive", "--session", "dddddddd", "--kill-if-running")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual([c["command"] for c in self.calls()], ["kill", "archive"])
+
+    def test_archive_working_refused_even_with_kill_flag(self):
+        result = self.run_reaper("archive", "--session", "cccccccc", "--kill-if-running", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.calls(), [])
+
     def test_archive_multiple_finished(self):
-        self.run_reaper("archive", "--session", "bbbbbbbb", "--session", "dddddddd")
+        self.run_reaper("archive", "--session", "bbbbbbbb", "--session", "dead0001")
         self.assertEqual([c["command"] for c in self.calls()], ["archive", "archive"])
-        self.assertEqual([c["session"] for c in self.calls()], ["bbbbbbbb", "dddddddd"])
+        self.assertEqual([c["session"] for c in self.calls()], ["bbbbbbbb", "dead0001"])
 
     def test_archive_refuses_main_and_working(self):
         result = self.run_reaper("archive", "--session", "main-xxxx", check=False)

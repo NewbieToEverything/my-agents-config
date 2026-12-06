@@ -299,7 +299,7 @@ def manager_archive(manager: str, session_id: str) -> tuple[bool, str]:
 
 
 def archive_sessions(con: sqlite3.Connection, args: argparse.Namespace) -> int:
-    """Archive explicitly listed finished child sessions; never kill, never main."""
+    """Stop (when requested) and archive explicitly listed completed child sessions."""
     try:
         sessions = manager_sessions(args.manager)
     except Exception as error:  # noqa: BLE001
@@ -320,12 +320,33 @@ def archive_sessions(con: sqlite3.Connection, args: argparse.Namespace) -> int:
             results.append({"session": session_id, "ok": False, "error": "protected", "detail": reason})
             continue
         status = str(row.get("status") or "")
-        if status not in {"finished", "dead"}:
+        if status not in {"finished", "dead", "idle"}:
             results.append({"session": session_id, "ok": False, "error": "not-finished", "status": status})
             continue
+        if status == "idle" and not args.kill_if_running:
+            results.append({"session": session_id, "ok": False, "error": "idle-needs-kill-if-running"})
+            continue
+        if row.get("running") and not args.kill_if_running:
+            results.append({"session": session_id, "ok": False, "error": "running-needs-kill-if-running"})
+            continue
+        killed = False
+        if row.get("running"):
+            killed, detail = manager_kill(args.manager, session_id)
+            if not killed:
+                results.append({"session": session_id, "ok": False, "error": "kill-failed", "detail": detail})
+                continue
+            try:
+                after = find_session(manager_sessions(args.manager), session_id)
+            except Exception as error:  # noqa: BLE001
+                results.append({"session": session_id, "ok": False, "error": "post-kill-check-failed",
+                                "detail": str(error)})
+                continue
+            if after is not None and after.get("running"):
+                results.append({"session": session_id, "ok": False, "error": "still-running"})
+                continue
         ok, detail = manager_archive(args.manager, session_id)
-        results.append({"session": session_id, "ok": ok, "detail": detail})
-        log_line(con, "archive", session=session_id, ok=ok)
+        results.append({"session": session_id, "ok": ok, "killed": killed, "detail": detail})
+        log_line(con, "archive", session=session_id, ok=ok, killed=killed)
     jprint({"ok": all(item["ok"] for item in results), "results": results})
     return 0 if all(item["ok"] for item in results) else 2
 
@@ -526,9 +547,11 @@ def main() -> int:
     cancel = sub.add_parser("cancel", help="cancel a pending request")
     cancel.add_argument("--session", required=True)
 
-    archive = sub.add_parser("archive", help="archive explicitly listed finished child sessions")
+    archive = sub.add_parser("archive", help="archive explicitly listed completed child sessions")
     archive.add_argument("--session", action="append", required=True,
-                         help="finished/dead session ID; repeat for multiple sessions")
+                         help="finished/dead/idle session ID; repeat for multiple sessions")
+    archive.add_argument("--kill-if-running", action="store_true",
+                         help="stop an idle/finished running process before archiving")
 
     protect = sub.add_parser("protect", help="permanently protect a session ID")
     protect.add_argument("--session", required=True)

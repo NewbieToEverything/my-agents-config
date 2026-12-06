@@ -30,8 +30,8 @@ agent-manager sessions --json
 
 | 状态 | kill | archive | 说明 |
 |---|---|---|---|
-| `finished` / `dead` | 可省略 | 允许 | 计划收尾默认走 archive；不先 kill |
-| `idle` | 允许（需用户明确同意） | 拒绝 | 进程可能仍存活；归档只针对已完成 |
+| `finished` / `dead` | 可省略 | 允许；running 时需 `--kill-if-running` | 计划收尾默认走 kill+archive；不先 kill 只适用于已停止进程 |
+| `idle` | 允许（需用户明确同意） | 需 `--kill-if-running` | 进程可能仍存活；先官方 kill 再 archive |
 | `working` / `starting` / `waiting` | 拒绝 | 拒绝 | 不打断活动任务；`starting` 只有卡死时可用 kill 的 `--allow-starting` |
 | `main` / `main-*` / `self` | 拒绝 | 拒绝 | 主会话永远保留 |
 | Hermes / 远程 `host::id` | 拒绝 | 拒绝 | 不在本 skill 范围 |
@@ -41,10 +41,13 @@ agent-manager sessions --json
 
 ```sh
 python3 "$SKILL/subsession_manage.py" --db "$DB" archive \
-  --session <child-id-1> --session <child-id-2>
+  --session <child-id-1> --session <child-id-2> --kill-if-running
 ```
 
-底层命令是 `agent-manager archive <id>`；需要恢复时由用户显式执行 `agent-manager archive <id> --restore`。归档不会先 kill，也不会把 `working` 会话强制结束。
+- `finished`/`dead` 且进程已停止：直接 `agent-manager archive <id>`。
+- `finished`/`dead` 但进程仍 running，或 `idle`：先官方 `agent-manager kill <id>`，复核已停止后再 `agent-manager archive <id>`。
+- `working`/`starting`/`waiting` 即使带 flag 也拒绝；不会把活动任务强制结束。
+- 归档后恢复由用户显式执行 `agent-manager archive <id> --restore`。
 
 需要释放内存但仍保留会话时，才走终止队列：
 
@@ -121,17 +124,17 @@ python3 "$SKILL/subsession_manage.py" --db "$DB" unprotect --session <session-id
 
 ## 计划收尾归档
 
-每个完整计划验收后，除主会话外归档本轮所有子会话。先用 `agent-manager sessions --json` 确认它们的状态和 ID，再显式列出：
+每个完整计划/追加轮次验收后，除主会话外处理本轮所有子会话。先用 `agent-manager sessions --json` 确认状态和 ID，再显式列出：
 
 ```sh
 python3 "$SKILL/subsession_manage.py" --db "$DB" archive \
-  --session <child-id-1> --session <child-id-2>
+  --session <child-id-1> --session <child-id-2> --kill-if-running
 ```
 
-- 只归档 `finished`/`dead` 的子会话；`working`/`starting`/`waiting` 拒绝，保持原状。
+- `finished`/`dead` 且已停止：直接 archive；`finished`/`dead` 仍 running 或 `idle`：先官方 kill，复核停止后再 archive。
+- `working`/`starting`/`waiting` 即使带 flag 也拒绝，保持原状。
 - 永不归档 main/main-*/self、Hermes、远程 `host::id`、显式 `protected` 会话，也不归档不属于本计划的会话。
-- 该动作只调用官方 `agent-manager archive <id>`，不会先 kill；归档后会话仍可由 Agent Manager restore/revive。
-- 返回值逐项列出 ok/error；不要用 `pkill`、按名称匹配或直接操作 Manager 状态库。
+- 归档后会话仍可由 Agent Manager `archive --restore` 恢复；返回值逐项列出 ok/error。不要用 `pkill`、按名称匹配或直接操作 Manager 状态库。
 
 ## 调度语义
 
