@@ -1,0 +1,408 @@
+"""单文件 CLI 的 inbox 两命令单测（标准库 unittest，临时 fixture 库）。
+
+fixture schema 与真实 session_inbox 表一致。
+禁止对真实 state.db 做任何写（含 claim）；本文件只碰临时库。
+运行：python3 -m unittest tests.test_inbox -v
+（或在仓库根执行 python3 tests/test_inbox.py）
+"""
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "tools" / "agent-manager-cli.py"
+
+
+def _load_cli_module():
+    """按路径载入单文件 CLI 模块（文件名带连字符，不能用普通 import）。"""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("agent_manager_cli_inbox", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+# 与真实库 sqlite_master 中 session_inbox 的 CREATE 语句一致。
+SCHEMA_SQL = """
+CREATE TABLE session_inbox (
+			id           INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_id   TEXT    NOT NULL,
+			sender_id    TEXT    NOT NULL,
+			sender_name  TEXT    NOT NULL,
+			body         TEXT    NOT NULL,
+			fingerprint  TEXT    NOT NULL,
+			sent_at      INTEGER NOT NULL,
+			claimed_at   INTEGER NOT NULL DEFAULT 0,
+			delivered_at INTEGER NOT NULL DEFAULT 0,
+			read_at      INTEGER NOT NULL DEFAULT 0
+		, dropped_at INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX session_inbox_queue ON session_inbox (session_id, delivered_at, id);
+CREATE INDEX session_inbox_sender ON session_inbox (session_id, sender_id, sent_at);
+"""
+
+COLUMNS = (
+    "id, session_id, sender_id, sender_name, body, fingerprint, "
+    "sent_at, claimed_at, delivered_at, read_at, dropped_at"
+)
+
+# (session_id, sender_id, sender_name, body, fingerprint, sent_at,
+#  claimed_at, delivered_at, read_at, dropped_at)
+FIXTURE_ROWS = [
+    # sessA: pending 未 claim（最旧 pending，peek/claim 目标）
+    ("sessA", "s1", "Alice", "A-first-oldest", "fp-a1", 111, 0, 0, 0, 0),
+    # sessA: pending 已 claim（仍算 pending）
+    ("sessA", "s2", "Bob", "A-second-claimed-pending", "fp-a2", 222,
+     1700000000000000001, 0, 0, 0),
+    # sessA: 已 delivered
+    ("sessA", "s1", "Alice", "A-delivered", "fp-a3", 333,
+     1700000000000000002, 1700000000000000003, 1700000000000000004, 0),
+    # sessA: 已 dropped（原生投递同时置 delivered_at 与 dropped_at）
+    ("sessA", "s3", "Carol", "A-dropped", "fp-a4", 444,
+     1700000000000000005, 1700000000000000006, 0, 1700000000000000006),
+    # sessB: 最旧的是已 delivered 行（peek 必须跳过它）
+    ("sessB", "s1", "Alice", "B-delivered-old", "fp-b1", 555,
+     1700000000000000007, 1700000000000000008, 0, 0),
+    # sessB: pending 未 claim
+    ("sessB", "s2", "Bob", "B-pending", "fp-b2", 666, 0, 0, 0, 0),
+    # sessB: 已 dropped
+    ("sessB", "s3", "Carol", "B-dropped", "fp-b3", 777,
+     1700000000000000009, 1700000000000000010, 0, 1700000000000000010),
+    # sessEmpty: 只有已 delivered 行，无 pending
+    ("sessEmpty", "s1", "Alice", "E-delivered-only", "fp-e1", 888,
+     1700000000000000011, 1700000000000000012, 0, 0),
+    # sessC: 两条未 claim pending（二次 --claim 应取下一条）
+    ("sessC", "s1", "Alice", "C-first", "fp-c1", 901, 0, 0, 0, 0),
+    ("sessC", "s1", "Alice", "C-second", "fp-c2", 902, 0, 0, 0, 0),
+]
+
+
+class InboxCliTest(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.db_path = Path(self._tmpdir.name) / "fixture.db"
+        con = sqlite3.connect(str(self.db_path))
+        try:
+            con.executescript(SCHEMA_SQL)
+            con.executemany(
+                "INSERT INTO session_inbox (session_id, sender_id, "
+                "sender_name, body, fingerprint, sent_at, claimed_at, "
+                "delivered_at, read_at, dropped_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                FIXTURE_ROWS,
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    # -- 工具 ------------------------------------------------------------
+    def run_cli(self, *args, extra_env=None):
+        env = dict(os.environ)
+        env.pop("AGENT_MANAGER_STATE_DB", None)
+        if extra_env:
+            for key, value in extra_env.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(ROOT),
+        )
+
+    def run_json(self, *args, extra_env=None):
+        proc = self.run_cli(*args, extra_env=extra_env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def snapshot(self):
+        """逐字段全行快照（按 id 排序的元组列表）。"""
+        con = sqlite3.connect(str(self.db_path))
+        try:
+            return con.execute(
+                f"SELECT {COLUMNS} FROM session_inbox ORDER BY id ASC"
+            ).fetchall()
+        finally:
+            con.close()
+
+    # -- count -----------------------------------------------------------
+    def test_count_pending_includes_claimed_not_delivered(self):
+        # sessA: 未 claim pending + 已 claim pending = 2（与管理器 COUNT 一致）
+        data = self.run_json(
+            "inbox-count", "sessA", "--state-db", str(self.db_path), "--json"
+        )
+        self.assertEqual(data["session_id"], "sessA")
+        self.assertEqual(data["pending"], 2)
+        self.assertEqual(data["state_db"], str(self.db_path))
+        # sessB: 仅 1 条 pending（delivered/dropped 不算）
+        data_b = self.run_json(
+            "inbox-count", "sessB", "--state-db", str(self.db_path), "--json"
+        )
+        self.assertEqual(data_b["pending"], 1)
+
+    def test_count_human_readable_one_line(self):
+        proc = self.run_cli(
+            "inbox-count", "sessA", "--state-db", str(self.db_path)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = proc.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("pending=2", lines[0])
+        self.assertIn("session_id=sessA", lines[0])
+
+    def test_count_nonexistent_session_is_zero(self):
+        data = self.run_json(
+            "inbox-count", "no-such-session",
+            "--state-db", str(self.db_path), "--json",
+        )
+        self.assertEqual(data["pending"], 0)
+
+    # -- peek ------------------------------------------------------------
+    def test_peek_returns_oldest_and_does_not_mutate_db(self):
+        before = self.snapshot()
+        data = self.run_json(
+            "receive", "sessA", "--state-db", str(self.db_path), "--json"
+        )
+        after = self.snapshot()
+        self.assertEqual(before, after)  # 逐字段快照零修改
+        self.assertFalse(data["consumed"])
+        self.assertFalse(data["empty"])
+        self.assertEqual(data["body"], "A-first-oldest")
+        self.assertEqual(data["sender_id"], "s1")
+        self.assertEqual(data["sender_name"], "Alice")
+        self.assertEqual(data["sent_at"], 111)
+        self.assertEqual(data["claimed_at"], 0)
+        # id 应是 sessA 中最小的 pending 行（第一行插入）
+        self.assertEqual(data["id"], before[0][0])
+
+    def test_peek_skips_older_delivered_row(self):
+        data = self.run_json(
+            "receive", "sessB", "--state-db", str(self.db_path), "--json"
+        )
+        self.assertEqual(data["body"], "B-pending")
+        self.assertFalse(data["consumed"])
+
+    def test_peek_human_output_marks_not_consumed(self):
+        proc = self.run_cli(
+            "receive", "sessA", "--state-db", str(self.db_path)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("consumed=false", proc.stdout)
+        self.assertIn("body=A-first-oldest", proc.stdout)
+
+    # -- claim -----------------------------------------------------------
+    def test_claim_success_only_target_row_changes(self):
+        before = self.snapshot()
+        pending_before = self.run_json(
+            "inbox-count", "sessA", "--state-db", str(self.db_path), "--json"
+        )["pending"]
+        before_ns = time.time_ns()
+        data = self.run_json(
+            "receive", "sessA", "--state-db", str(self.db_path),
+            "--json", "--claim",
+        )
+        after_ns = time.time_ns()
+        after = self.snapshot()
+        pending_after = self.run_json(
+            "inbox-count", "sessA", "--state-db", str(self.db_path), "--json"
+        )["pending"]
+
+        self.assertTrue(data["consumed"])
+        self.assertFalse(data["empty"])
+        self.assertEqual(data["body"], "A-first-oldest")
+        claimed_at = data["claimed_at"]
+        self.assertNotEqual(claimed_at, 0)
+        self.assertGreaterEqual(claimed_at, before_ns)
+        self.assertLessEqual(claimed_at, after_ns)
+        # 原子消耗一条：pending 减少 1（sessA 2 -> 1）。
+        self.assertEqual(pending_before, 2)
+        self.assertEqual(pending_after, pending_before - 1)
+
+        # 仅目标行（首行）变化，且仅 claimed_at/delivered_at 两列变化，
+        # 二者非零且相等（同一 now_ns）；read_at/dropped_at 仍为 0，
+        # 未碰 body/fingerprint 等其余列，其余行逐字段不变。
+        self.assertEqual(len(before), len(after))
+        for idx, (old_row, new_row) in enumerate(zip(before, after)):
+            if idx == 0:
+                self.assertEqual(old_row[:7], new_row[:7])
+                self.assertEqual(new_row[7], claimed_at)
+                self.assertEqual(new_row[8], claimed_at)
+                self.assertEqual(old_row[9:], new_row[9:])
+                self.assertEqual(new_row[9:], (0, 0))
+            else:
+                self.assertEqual(old_row, new_row)
+
+    def _pending(self, session_id):
+        return self.run_json(
+            "inbox-count", session_id, "--state-db", str(self.db_path), "--json"
+        )["pending"]
+
+    def test_second_claim_takes_next_unclaimed_row(self):
+        # sessC 有两条未领取 pending：连续两次 --claim 各消耗最旧一条，
+        # 第二次取下一条（不报 CLAIM_LOST），pending 2 -> 1 -> 0。
+        before = self.snapshot()
+        self.assertEqual(self._pending("sessC"), 2)
+
+        first = self.run_json(
+            "receive", "sessC", "--state-db", str(self.db_path),
+            "--json", "--claim",
+        )
+        self.assertTrue(first["consumed"])
+        self.assertEqual(first["body"], "C-first")
+        self.assertEqual(self._pending("sessC"), 1)
+
+        second = self.run_json(
+            "receive", "sessC", "--state-db", str(self.db_path),
+            "--json", "--claim",
+        )
+        self.assertTrue(second["consumed"])
+        self.assertEqual(second["body"], "C-second")
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(self._pending("sessC"), 0)
+
+        # 两行均 claimed==delivered 非零、read/dropped 仍 0；
+        # 非 sessC 行与起始快照逐字段一致。
+        after = self.snapshot()
+        for old_row, new_row in zip(before, after):
+            if new_row[1] == "sessC":
+                self.assertEqual(old_row[:7], new_row[:7])
+                self.assertNotEqual(new_row[7], 0)
+                self.assertEqual(new_row[7], new_row[8])
+                self.assertEqual(new_row[9:], (0, 0))
+            else:
+                self.assertEqual(old_row, new_row)
+
+    def test_claim_skips_already_claimed_pending_row(self):
+        # sessA 第二行是已 claim 未 delivered 的 pending：claim 选择谓词
+        # （claimed_at=0）跳过它。消耗首行后第二次 claim 应 empty，
+        # 且整库逐字段不变、该行 claimed_at 保持原值未被碰。
+        first = self.run_json(
+            "receive", "sessA", "--state-db", str(self.db_path),
+            "--json", "--claim",
+        )
+        self.assertTrue(first["consumed"])
+        after_first = self.snapshot()
+
+        data = self.run_json(
+            "receive", "sessA", "--state-db", str(self.db_path),
+            "--json", "--claim",
+        )
+        self.assertTrue(data["empty"])
+        self.assertFalse(data["consumed"])
+        self.assertEqual(self.snapshot(), after_first)
+        second_row = self.snapshot()[1]
+        self.assertEqual(second_row[7], 1700000000000000001)
+        self.assertEqual(second_row[8], 0)
+
+    def test_claim_lost_when_cas_misses_no_retry_no_touch(self):
+        # BEGIN IMMEDIATE 事务内的真实竞态不可达；用连接包装在 SELECT 后、
+        # CAS 前模拟他人抢先 claim 同一行，验证 CAS rowcount=0 分支：
+        # 回滚报 claim_lost，整库逐字段不变（回滚连带撤销模拟抢占），
+        # 不重试、不碰下一条。（CLI 退出码 3 的映射代码与此分支一一对应。）
+        module = _load_cli_module()
+        real_connect = module.sqlite3.connect
+        fired = {"hit": False}
+
+        class RacingConn:
+            def __init__(self, con):
+                self._con = con
+
+            def execute(self, sql, params=(), *args, **kwargs):
+                if not fired["hit"] and sql.startswith(
+                    "UPDATE session_inbox SET claimed_at"
+                ):
+                    fired["hit"] = True
+                    self._con.execute(
+                        "UPDATE session_inbox SET claimed_at = 424242 WHERE id = ?",
+                        (params[2],),
+                    )
+                return self._con.execute(sql, params, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._con, name)
+
+        def fake_connect(*args, **kwargs):
+            return RacingConn(real_connect(*args, **kwargs))
+
+        before = self.snapshot()
+        module.sqlite3.connect = fake_connect
+        try:
+            status, row, attempted = module.claim_oldest(self.db_path, "sessA")
+        finally:
+            module.sqlite3.connect = real_connect
+
+        self.assertTrue(fired["hit"])
+        self.assertEqual(status, "claim_lost")
+        self.assertIsNone(row)
+        self.assertEqual(attempted, before[0][0])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_receive_no_pending_exit0_empty(self):
+        for extra in ([], ["--claim"]):
+            data = self.run_json(
+                "receive", "sessEmpty", "--state-db", str(self.db_path),
+                "--json", *extra,
+            )
+            self.assertTrue(data["empty"])
+            self.assertFalse(data["consumed"])
+
+    # -- 路径解析与缺库 ----------------------------------------------------
+    def test_missing_db_exit1_and_not_created(self):
+        missing = Path(self._tmpdir.name) / "missing.db"
+        for args in (
+            ("inbox-count", "sessA"),
+            ("receive", "sessA"),
+            ("receive", "sessA", "--claim"),
+        ):
+            proc = self.run_cli(*args, "--state-db", str(missing))
+            self.assertEqual(proc.returncode, 1, args)
+            self.assertIn("not found", proc.stderr)
+            self.assertFalse(missing.exists())
+
+    def test_env_var_resolution_and_explicit_override(self):
+        data = self.run_json(
+            "inbox-count", "sessB", "--json",
+            extra_env={"AGENT_MANAGER_STATE_DB": str(self.db_path)},
+        )
+        self.assertEqual(data["pending"], 1)
+        # --state-db 优先于（错误的）环境变量
+        data2 = self.run_json(
+            "inbox-count", "sessA", "--state-db", str(self.db_path), "--json",
+            extra_env={
+                "AGENT_MANAGER_STATE_DB": str(
+                    Path(self._tmpdir.name) / "bogus.db"
+                )
+            },
+        )
+        self.assertEqual(data2["pending"], 2)
+
+    # -- help ------------------------------------------------------------
+    def test_help_documents_semantics_and_exit_codes(self):
+        proc = self.run_cli("receive", "--help")
+        self.assertEqual(proc.returncode, 0)
+        for needle in (
+            "peek", "--claim", "CLAIM_LOST",
+            "退出码", "0=", "1=", "2=", "3=",
+            "原子消耗", "不可逆", "claimed_at", "delivered_at",
+            "实测结论", "3385",
+        ):
+            self.assertIn(needle, proc.stdout)
+
+        proc = self.run_cli("inbox-count", "--help")
+        self.assertEqual(proc.returncode, 0)
+        for needle in ("只读", "退出码", "0=", "1=", "2=", "3="):
+            self.assertIn(needle, proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

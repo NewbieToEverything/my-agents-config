@@ -20,6 +20,7 @@ my-agents-config 集中管理 OpenCode、Codex 和 pi 共用的全局指令、sk
 | `AGENTS.md` | 全局指令文件，通过软链接分别供 OpenCode（`~/.config/opencode/AGENTS.md`）、Codex（`~/.codex/AGENTS.md`）与 pi（`~/.pi/agent/AGENTS.md`）加载 |
 | `opencode.json` | OpenCode 的本地全局配置，保存在 `~/.config/opencode/opencode.json`。可能含 API key，不纳入版本控制 |
 | `rules/` | 专项规则文件。OpenCode 通过 `opencode.json` 的 `instructions` 字段引入；Codex 和 pi 通过 `AGENTS.md`「按任务读取专项规则」一节按需读取 |
+| `tools/agent-manager-cli.py` | Agent Manager 会话运维单文件 CLI（`audit`/`kill`/`spawn` 系/`poll-status`/`inbox-count`/`receive`）。用法见下方「agent-manager-cli」一节 |
 
 软链接总览：
 | 目标路径 | 源路径 |
@@ -118,3 +119,86 @@ ln -sf ~/projects/my-agents-config/skills/* ~/.agents/skills/
 - OpenCode：在 `opencode.json` 的 `instructions` 数组里追加文件、glob 或 URL。
 
 注意：Codex 的系统提示词已内置官方 GPT-6.2 prompting 建议（任务推进、最终回复自包含等），无需在 `AGENTS.md` 重复。
+
+## agent-manager-cli：Agent Manager 会话运维命令行
+
+agent-manager-cli 是 Agent Manager 会话的运维命令行工具。你用它审计已归档仍占用的会话，按精确 ID 释放已终结会话的进程，经统一启动门派发新 worker，再只读查看或单条领取会话收件队列里的消息。
+
+### 快速开始
+
+把源文件 `tools/agent-manager-cli.py` 复制到 `~/.local/bin/agent-manager-cli` 并加可执行位：
+
+```bash
+cp ~/projects/my-agents-config/tools/agent-manager-cli.py ~/.local/bin/agent-manager-cli
+chmod +x ~/.local/bin/agent-manager-cli
+agent-manager-cli --version
+agent-manager-cli audit   # 先跑一次只读审计，看积压和异常分类
+```
+
+### 配置
+
+没有必填配置。CLI 默认调用 PATH 中的 `agent-manager` 查会话列表。全局选项可以写在子命令前，也可以写在子命令后。前后都写时，以子命令后的值为准。
+
+| 名称 | 类型 | 默认值 | 含义 |
+| --- | --- | --- | --- |
+| `--sessions-file <path>` | 路径 | 无 | 从该 JSON 文件读会话列表，不调用 am-bin。主要供测试和离线审计 |
+| `--am-bin <path>` | 路径 | `agent-manager`（或 `$AGENT_MANAGER_BIN`） | 实际调用的 Agent Manager 可执行文件 |
+| `--json` | 开关 | 关 | 以 JSON 输出结果 |
+| `--version` | 开关 | 无 | 输出版本号后退出 |
+| `--state-db <path>` | 路径 | 按下方环境变量顺序解析 | `inbox-count`/`receive` 读的状态库路径，见同名环境变量 |
+| `AGENT_MANAGER_STATE_DB`（环境变量） | 路径 | 无 | 状态库路径。优先级：`--state-db` > 本变量 > `~/.config/agent-manager/state.db`。缺库时报错退出 1，绝不新建库 |
+| `AGENT_MANAGER_CLI_SPAWN_WORKER`（环境变量） | 路径 | 无 | `spawn` 系委托的 spawn-worker 脚本路径。主要供测试注入假脚本 |
+| `SPAWN_WORKER_SH`（环境变量） | 路径 | 无 | 同上。定位 spawn-worker.sh 的完整顺序：`--spawn-worker` 参数 > `AGENT_MANAGER_CLI_SPAWN_WORKER` > `SPAWN_WORKER_SH` > `~/projects/clipbridge/tools/spawn-worker.sh` > 当前目录下 `./tools/spawn-worker.sh` |
+
+### 用法
+
+各子命令的完整参数以 `agent-manager-cli <子命令> --help` 为准。
+
+| 子命令 | 用途 |
+| --- | --- |
+| `audit` | 只读审计。按已归档仍运行、已终结未归档、状态未知三类计数，并逐项列出会话。状态可疑项只标 UNKNOWN，不下结论 |
+| `kill` | 释放会话进程。默认只预览不执行，见下方安全不变式 |
+| `spawn` | 经统一启动门创建空会话并派单。未就绪时返回退出码 10（PENDING），不发送任务 |
+| `spawn-check` | 只读检查指定会话是否就绪，不发送任务 |
+| `spawn-resume` | 对已创建的空会话再检查一次，就绪才发送一次任务。会话 ID 可写成位置参数，也可用 `--session-id`，二选一必填 |
+| `poll-status` | 查一次直属在途会话快照。定时器状态由原生 automation MCP 掌握，CLI 读不到，输出标注 `automation=UNKNOWN` 并给出核查步骤，不猜测 |
+| `inbox-count` | 只读计数：数某会话收件队列里 pending（已投递标记未置位）的消息条数 |
+| `receive` | 取某会话最旧一条 pending 消息。默认只读 peek，不消耗消息；加 `--claim` 才原子消耗最旧一条未领取 pending（同置 claimed+delivered），语义见下方安全不变式 |
+
+派单与收件示例：
+
+```bash
+agent-manager-cli spawn --task-file <任务文件> --name <PLAN-WID-slug> \
+    --directory <仓库根目录> --environment <配置档名>
+agent-manager-cli spawn-check <session-id>
+agent-manager-cli spawn-resume <session-id> --task-file <任务文件>
+agent-manager-cli inbox-count <session-id>
+agent-manager-cli receive <session-id>          # 只读 peek，不消耗
+agent-manager-cli receive <session-id> --claim  # 原子消耗最旧一条未领取 pending
+```
+
+### 安全不变式
+
+- **精确 ID。** 所有释放操作只认会话列表里的精确 session ID。不按名称、进程名或共享 tmux/server 模糊匹配，不直接改 Manager 状态库（收件领取的 CAS 除外，见收件一条）。
+- **保护清单。** 以下会话永不自动释放：当前会话（self）、当前 ROOT、`main` / `main-*`、用户指定保留者（`--keep`）、Hermes、远程会话，以及状态为 `working` / `starting` / `waiting` 的会话。已归档仍运行但状态为 `working` 的会话默认跳过。加 `--allow-working-archived` 才纳入，调用方须先核实屏幕确实无活动。
+- **默认 dry-run。** `kill` 不加 `--execute` 时只是预览候选与跳过理由。它只查询会话列表，不调用任何 archive / kill。
+- **先 archive 后 kill，失败续跑。** `--execute` 时逐项先归档，回读确认 `archived=true` 后再终止进程，单项失败后继续处理剩余项。只归档不终止不算释放：归档只移出活动列表，进程要靠 kill 才释放，事后回读 `running=false` 才算完成。
+- **spawn 只透传一次。** `spawn`/`spawn-check`/`spawn-resume` 各调用一次统一启动门脚本 `spawn-worker.sh`，原样转发输出和退出码。不重试、不等待、不换渠道发任务。`spawn-resume` 仍未就绪时退出码 10 原样返回，下个巡检周期再由调用方续发。
+- **poll-status 只一发。** 本命令只读一次会话列表并打印分类，不建任何循环或定时。巡检定时器仍归原生 automation MCP。
+- **收件默认不消耗。** `receive` 默认是只读 peek：不写库，消息没被消耗，管理器仍可能原生投递该条。`inbox-count` 同样只读计数。
+- **领取原子消耗一条。** `receive --claim` 在单个事务（BEGIN IMMEDIATE，busy_timeout=5000）里选最旧一条未领取 pending（`delivered_at=0` 且 `claimed_at=0`），再执行单条 CAS：把 `claimed_at` 和 `delivered_at` 置为同一 `time.time_ns()`，谓词为 `id=? AND claimed_at=0 AND delivered_at=0`。成功即 `consumed=true`，该行退出 pending，管理器 Prune 后续自然删已投递旧行。CAS 未命中就回滚并以退出码 3 报 CLAIM_LOST，不重试、不碰下一条。消耗一条不可逆。实测结论（2026-12-10 本机管理器）：在一次性会话里入队一条唯一标记消息，`--claim` 消耗后 pending 归零；目标会话结束长任务并终结后，两次读屏标记出现次数均为 0（未被原生投递进 pane），该行逐字段未被管理器改动，状态由 `delivered_at` 派生为 delivered。Prune 的删除时机及其他管理器版本未实测。CLI 禁止写 `dropped_at`/`read_at`，禁止删行，禁止代投递打字，禁止改消息正文和指纹，禁止动 `delivered_at!=0` 的已投递行。
+
+### 退出码
+
+| 代码 | 含义 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | 运行失败，或部分成功（`kill` 有单项失败时仍处理完其余项；收件系含状态库缺失或 schema 不符） |
+| 2 | 参数错误（含 spawn-worker.sh 定位失败） |
+| 3 | CLAIM_LOST，仅 `receive --claim`：最旧一条已被他人领取，已回滚，未重试 |
+| 10 | PENDING，仅 `spawn` 系。会话已建但未就绪，任务未发送。用 `spawn-check` 复查，下个巡检周期用 `spawn-resume` 续发 |
+
+### 与旧技能的关系
+
+本 CLI 取代旧全局技能 `agent-manager` 的操作入口，包括 kill / poll / spawn 三份 `references` 子命令文档和只读巡查脚本 `scripts/audit_sessions.py`。对应关系：`audit` 取代巡查脚本，`kill` 取代 kill 子命令流程，`poll-status` 取代 poll 的定时器核查，`spawn` / `spawn-check` / `spawn-resume` 取代 spawn 子命令的两步派单与定时续发。`inbox-count` / `receive` 是新增能力：旧技能没有收件队列的读/收入口。
+
