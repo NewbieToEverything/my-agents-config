@@ -1,7 +1,8 @@
 """单文件 CLI 的 inbox 两命令单测（标准库 unittest，临时 fixture 库）。
 
 fixture schema 与真实 session_inbox 表一致。
-禁止对真实 state.db 做任何写（含 claim）；本文件只碰临时库。
+禁止对真实 state.db 做任何写（含 receive 消耗）；本文件只碰临时库。
+receive 只有一个版本：默认调用即取回最旧一条并清掉它（消耗一条）。
 运行：python3 -m unittest tests.test_inbox -v
 （或在仓库根执行 python3 tests/test_inbox.py）
 """
@@ -55,9 +56,9 @@ COLUMNS = (
 # (session_id, sender_id, sender_name, body, fingerprint, sent_at,
 #  claimed_at, delivered_at, read_at, dropped_at)
 FIXTURE_ROWS = [
-    # sessA: pending 未 claim（最旧 pending，peek/claim 目标）
+    # sessA: pending 未领取（最旧 pending，receive 目标）
     ("sessA", "s1", "Alice", "A-first-oldest", "fp-a1", 111, 0, 0, 0, 0),
-    # sessA: pending 已 claim（仍算 pending）
+    # sessA: pending 已领取（仍算 pending）
     ("sessA", "s2", "Bob", "A-second-claimed-pending", "fp-a2", 222,
      1700000000000000001, 0, 0, 0),
     # sessA: 已 delivered
@@ -66,10 +67,10 @@ FIXTURE_ROWS = [
     # sessA: 已 dropped（原生投递同时置 delivered_at 与 dropped_at）
     ("sessA", "s3", "Carol", "A-dropped", "fp-a4", 444,
      1700000000000000005, 1700000000000000006, 0, 1700000000000000006),
-    # sessB: 最旧的是已 delivered 行（peek 必须跳过它）
+    # sessB: 最旧的是已 delivered 行（receive 必须跳过它）
     ("sessB", "s1", "Alice", "B-delivered-old", "fp-b1", 555,
      1700000000000000007, 1700000000000000008, 0, 0),
-    # sessB: pending 未 claim
+    # sessB: pending 未领取
     ("sessB", "s2", "Bob", "B-pending", "fp-b2", 666, 0, 0, 0, 0),
     # sessB: 已 dropped
     ("sessB", "s3", "Carol", "B-dropped", "fp-b3", 777,
@@ -77,7 +78,7 @@ FIXTURE_ROWS = [
     # sessEmpty: 只有已 delivered 行，无 pending
     ("sessEmpty", "s1", "Alice", "E-delivered-only", "fp-e1", 888,
      1700000000000000011, 1700000000000000012, 0, 0),
-    # sessC: 两条未 claim pending（二次 --claim 应取下一条）
+    # sessC: 两条未领取 pending（二次 receive 应取下一条）
     ("sessC", "s1", "Alice", "C-first", "fp-c1", 901, 0, 0, 0, 0),
     ("sessC", "s1", "Alice", "C-second", "fp-c2", 902, 0, 0, 0, 0),
 ]
@@ -137,7 +138,7 @@ class InboxCliTest(unittest.TestCase):
 
     # -- count -----------------------------------------------------------
     def test_count_pending_includes_claimed_not_delivered(self):
-        # sessA: 未 claim pending + 已 claim pending = 2（与管理器 COUNT 一致）
+        # sessA: 未领取 pending + 已领取 pending = 2（与管理器 COUNT 一致）
         data = self.run_json(
             "inbox-count", "sessA", "--state-db", str(self.db_path), "--json"
         )
@@ -167,41 +168,60 @@ class InboxCliTest(unittest.TestCase):
         )
         self.assertEqual(data["pending"], 0)
 
-    # -- peek ------------------------------------------------------------
-    def test_peek_returns_oldest_and_does_not_mutate_db(self):
+    # -- receive（单一版本：取回最旧一条并清掉）---------------------------
+    def test_receive_returns_oldest_and_consumes_it(self):
+        # 默认 receive（无任何选项）即消耗：取回最旧 pending 并清掉一条，
+        # 仅目标行 claimed_at/delivered_at 同置非零相等，pending 减一。
         before = self.snapshot()
+        before_ns = time.time_ns()
         data = self.run_json(
             "receive", "sessA", "--state-db", str(self.db_path), "--json"
         )
+        after_ns = time.time_ns()
         after = self.snapshot()
-        self.assertEqual(before, after)  # 逐字段快照零修改
-        self.assertFalse(data["consumed"])
+        self.assertTrue(data["consumed"])
         self.assertFalse(data["empty"])
+        self.assertEqual(data["mode"], "consume")
         self.assertEqual(data["body"], "A-first-oldest")
         self.assertEqual(data["sender_id"], "s1")
         self.assertEqual(data["sender_name"], "Alice")
         self.assertEqual(data["sent_at"], 111)
-        self.assertEqual(data["claimed_at"], 0)
+        claimed_at = data["claimed_at"]
+        self.assertNotEqual(claimed_at, 0)
+        self.assertGreaterEqual(claimed_at, before_ns)
+        self.assertLessEqual(claimed_at, after_ns)
         # id 应是 sessA 中最小的 pending 行（第一行插入）
         self.assertEqual(data["id"], before[0][0])
+        # 仅目标行变化：claimed_at==delivered_at 非零（同一 now_ns），
+        # read_at/dropped_at 仍为 0，其余行逐字段不变。
+        for idx, (old_row, new_row) in enumerate(zip(before, after)):
+            if idx == 0:
+                self.assertEqual(old_row[:7], new_row[:7])
+                self.assertEqual(new_row[7], claimed_at)
+                self.assertEqual(new_row[8], claimed_at)
+                self.assertEqual(new_row[9:], (0, 0))
+            else:
+                self.assertEqual(old_row, new_row)
 
-    def test_peek_skips_older_delivered_row(self):
+    def test_receive_skips_older_delivered_row(self):
         data = self.run_json(
             "receive", "sessB", "--state-db", str(self.db_path), "--json"
         )
         self.assertEqual(data["body"], "B-pending")
-        self.assertFalse(data["consumed"])
+        self.assertTrue(data["consumed"])
+        self.assertEqual(data["mode"], "consume")
 
-    def test_peek_human_output_marks_not_consumed(self):
+    def test_receive_human_output_marks_consumed(self):
         proc = self.run_cli(
             "receive", "sessA", "--state-db", str(self.db_path)
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("consumed=false", proc.stdout)
+        self.assertIn("consumed=true", proc.stdout)
+        self.assertIn("mode=consume", proc.stdout)
         self.assertIn("body=A-first-oldest", proc.stdout)
 
-    # -- claim -----------------------------------------------------------
-    def test_claim_success_only_target_row_changes(self):
+    # -- receive（续）：pending 递减与连续取回 ----------------------------
+    def test_receive_success_only_target_row_changes(self):
         before = self.snapshot()
         pending_before = self.run_json(
             "inbox-count", "sessA", "--state-db", str(self.db_path), "--json"
@@ -209,7 +229,7 @@ class InboxCliTest(unittest.TestCase):
         before_ns = time.time_ns()
         data = self.run_json(
             "receive", "sessA", "--state-db", str(self.db_path),
-            "--json", "--claim",
+            "--json",
         )
         after_ns = time.time_ns()
         after = self.snapshot()
@@ -247,15 +267,15 @@ class InboxCliTest(unittest.TestCase):
             "inbox-count", session_id, "--state-db", str(self.db_path), "--json"
         )["pending"]
 
-    def test_second_claim_takes_next_unclaimed_row(self):
-        # sessC 有两条未领取 pending：连续两次 --claim 各消耗最旧一条，
+    def test_second_receive_takes_next_unclaimed_row(self):
+        # sessC 有两条未领取 pending：连续两次 receive 各消耗最旧一条，
         # 第二次取下一条（不报 CLAIM_LOST），pending 2 -> 1 -> 0。
         before = self.snapshot()
         self.assertEqual(self._pending("sessC"), 2)
 
         first = self.run_json(
             "receive", "sessC", "--state-db", str(self.db_path),
-            "--json", "--claim",
+            "--json",
         )
         self.assertTrue(first["consumed"])
         self.assertEqual(first["body"], "C-first")
@@ -263,7 +283,7 @@ class InboxCliTest(unittest.TestCase):
 
         second = self.run_json(
             "receive", "sessC", "--state-db", str(self.db_path),
-            "--json", "--claim",
+            "--json",
         )
         self.assertTrue(second["consumed"])
         self.assertEqual(second["body"], "C-second")
@@ -282,20 +302,20 @@ class InboxCliTest(unittest.TestCase):
             else:
                 self.assertEqual(old_row, new_row)
 
-    def test_claim_skips_already_claimed_pending_row(self):
-        # sessA 第二行是已 claim 未 delivered 的 pending：claim 选择谓词
-        # （claimed_at=0）跳过它。消耗首行后第二次 claim 应 empty，
+    def test_receive_skips_already_claimed_pending_row(self):
+        # sessA 第二行是已领取未 delivered 的 pending：取回选择谓词
+        # （claimed_at=0）跳过它。消耗首行后第二次 receive 应 empty，
         # 且整库逐字段不变、该行 claimed_at 保持原值未被碰。
         first = self.run_json(
             "receive", "sessA", "--state-db", str(self.db_path),
-            "--json", "--claim",
+            "--json",
         )
         self.assertTrue(first["consumed"])
         after_first = self.snapshot()
 
         data = self.run_json(
             "receive", "sessA", "--state-db", str(self.db_path),
-            "--json", "--claim",
+            "--json",
         )
         self.assertTrue(data["empty"])
         self.assertFalse(data["consumed"])
@@ -304,9 +324,9 @@ class InboxCliTest(unittest.TestCase):
         self.assertEqual(second_row[7], 1700000000000000001)
         self.assertEqual(second_row[8], 0)
 
-    def test_claim_lost_when_cas_misses_no_retry_no_touch(self):
+    def test_receive_claim_lost_when_cas_misses_no_retry_no_touch(self):
         # BEGIN IMMEDIATE 事务内的真实竞态不可达；用连接包装在 SELECT 后、
-        # CAS 前模拟他人抢先 claim 同一行，验证 CAS rowcount=0 分支：
+        # CAS 前模拟他人抢先取走同一行，验证 CAS rowcount=0 分支：
         # 回滚报 claim_lost，整库逐字段不变（回滚连带撤销模拟抢占），
         # 不重试、不碰下一条。（CLI 退出码 3 的映射代码与此分支一一对应。）
         module = _load_cli_module()
@@ -348,13 +368,23 @@ class InboxCliTest(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
 
     def test_receive_no_pending_exit0_empty(self):
-        for extra in ([], ["--claim"]):
-            data = self.run_json(
-                "receive", "sessEmpty", "--state-db", str(self.db_path),
-                "--json", *extra,
-            )
-            self.assertTrue(data["empty"])
-            self.assertFalse(data["consumed"])
+        data = self.run_json(
+            "receive", "sessEmpty", "--state-db", str(self.db_path),
+            "--json",
+        )
+        self.assertTrue(data["empty"])
+        self.assertFalse(data["consumed"])
+        self.assertEqual(data["mode"], "consume")
+
+    def test_receive_rejects_removed_claim_option(self):
+        # receive 已无 --claim：作为未知参数 argparse 退出 2，不消耗任何行。
+        before = self.snapshot()
+        proc = self.run_cli(
+            "receive", "sessA", "--state-db", str(self.db_path), "--claim"
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("--claim", proc.stderr)
+        self.assertEqual(self.snapshot(), before)
 
     # -- 路径解析与缺库 ----------------------------------------------------
     def test_missing_db_exit1_and_not_created(self):
@@ -362,7 +392,6 @@ class InboxCliTest(unittest.TestCase):
         for args in (
             ("inbox-count", "sessA"),
             ("receive", "sessA"),
-            ("receive", "sessA", "--claim"),
         ):
             proc = self.run_cli(*args, "--state-db", str(missing))
             self.assertEqual(proc.returncode, 1, args)
@@ -391,12 +420,14 @@ class InboxCliTest(unittest.TestCase):
         proc = self.run_cli("receive", "--help")
         self.assertEqual(proc.returncode, 0)
         for needle in (
-            "peek", "--claim", "CLAIM_LOST",
+            "取回", "清掉", "CLAIM_LOST",
             "退出码", "0=", "1=", "2=", "3=",
-            "原子消耗", "不可逆", "claimed_at", "delivered_at",
-            "实测结论", "3385",
+            "原子", "不可逆", "claimed_at", "delivered_at",
+            "实测结论", "3385", "24h", "UNKNOWN",
         ):
             self.assertIn(needle, proc.stdout)
+        self.assertNotIn("--claim", proc.stdout)
+        self.assertNotIn("peek", proc.stdout)
 
         proc = self.run_cli("inbox-count", "--help")
         self.assertEqual(proc.returncode, 0)

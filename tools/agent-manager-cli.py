@@ -27,15 +27,25 @@ and forwards stdout, stderr and exit code unchanged.
 
 ``inbox-count`` / ``receive`` read ``session_inbox`` in the Manager
 state.db (``--state-db`` > ``$AGENT_MANAGER_STATE_DB`` > default path).
-``receive`` default is read-only peek; ``--claim`` atomically consumes
-exactly one row (single CAS setting claimed_at and delivered_at to the
-same time_ns(), irreversible).  Measured 2026-12-10 on this machine's
-manager with a one-shot live row: after consumption the target session
-went idle/finished without the marker ever entering its pane (two
-screen reads, zero hits), the row was left field-for-field unchanged,
-pending dropped to 0 and message-status derived "delivered" from
-delivered_at; Prune timing and other manager versions untested.  It
-never sets dropped_at/read_at, never deletes rows, never touches
+``receive`` has a single version: take the oldest pending message and
+clear it -- one BEGIN IMMEDIATE transaction selects the oldest
+unclaimed pending row (delivered_at=0 and claimed_at=0) and a single
+CAS sets claimed_at and delivered_at to the same time_ns()
+(irreversible, consumed=true, mode="consume").  Measured 2026-12-10
+on this machine's manager (0.50.0) with a one-shot live row: after
+consumption the target session went idle/finished without the marker
+ever entering its pane (two screen reads, zero hits), the row was left
+field-for-field unchanged, pending dropped to 0 and message-status
+derived "delivered" from delivered_at.  Prune measured 2026-12-10 in
+an isolated container (copy of the acceptance DB, real 0.50.0 binary,
+isolated HOME/TMUX_TMPDIR): rows older than about 24h by delivered_at
+were deleted within seconds of manager startup, probe bracket for
+the retention threshold [24h-4s, 24h+7s); the running-period Prune
+interval is UNKNOWN (no deletion seen during 4 min idle in the
+container nor 20s after a sessions query; read-only observation of
+the real DB saw >24h rows vanish within minutes, exact period
+untested).  Other manager versions untested.  It never sets
+dropped_at/read_at, never deletes rows, never touches
 body/fingerprint, never delivers by typing, never touches delivered rows.
 
 Data source: ``<am-bin> sessions --json``.
@@ -942,13 +952,7 @@ _COUNT_SQL = (
     "SELECT COUNT(*) FROM session_inbox "
     "WHERE session_id = ? AND delivered_at = 0"
 )
-_SELECT_OLDEST_SQL = (
-    "SELECT id, sender_id, sender_name, sent_at, claimed_at, body "
-    "FROM session_inbox "
-    "WHERE session_id = ? AND delivered_at = 0 "
-    "ORDER BY id ASC LIMIT 1"
-)
-# --claim 原子消耗：选最旧未领取 pending（delivered_at=0 且 claimed_at=0）。
+# receive 取回并清掉：选最旧未领取 pending（delivered_at=0 且 claimed_at=0）。
 _SELECT_OLDEST_CLAIMABLE_SQL = (
     "SELECT id, sender_id, sender_name, sent_at, claimed_at, body "
     "FROM session_inbox "
@@ -959,7 +963,7 @@ _SELECT_OLDEST_CLAIMABLE_SQL = (
 # 与投递完成置 delivered_at 合并为一次原子消耗（用户拍板）。claimed_at 与
 # delivered_at 写同一 now_ns；禁止写 dropped_at/read_at（保持 0）。
 # 2026-12-10 实弹（一次性会话行 3385）：消耗后标记未进 pane、行未被改动，
-# 结论见 _PEEK_TEXT。
+# 结论见 _RECEIVE_TEXT。
 _CLAIM_SQL = (
     "UPDATE session_inbox SET claimed_at = ?, delivered_at = ? "
     "WHERE id = ? AND claimed_at = 0 AND delivered_at = 0"
@@ -993,24 +997,29 @@ _EXIT_CODES_TEXT = """\
 退出码：0=成功（含无 pending 的 empty=true、计数为 0）；
 1=状态库缺失/schema 不含 session_inbox/数据库错误；
 2=参数用法错误（argparse）；
-3=CLAIM_LOST（仅 receive --claim：最旧可领取 pending 行的 CAS 未命中
-（已被他人 claim），已 ROLLBACK，未重试、未碰下一条）。"""
+3=CLAIM_LOST（receive：最旧可领取 pending 行的 CAS 未命中
+（已被他人取走），已 ROLLBACK，未重试、未碰下一条）。"""
 
-_PEEK_TEXT = """\
-默认 peek 只读：本命令不写库、消息未被消耗（consumed=false），
-管理器仍可能原生投递该条。--claim 才原子消耗一条：单事务
-BEGIN IMMEDIATE（busy_timeout=5000）内选最旧未领取 pending 行
-（delivered_at=0 且 claimed_at=0，ORDER BY id LIMIT 1），执行单条 CAS：
+_RECEIVE_TEXT = """\
+取回并清掉：receive 只有一个版本。取某会话最旧一条 pending 并清掉它：
+单事务 BEGIN IMMEDIATE（busy_timeout=5000）内选最旧未领取 pending 行
+（delivered_at=0 且 claimed_at=0，ORDER BY id LIMIT 1），执行单条原子 CAS：
 SET claimed_at=delivered_at=time.time_ns()（同一时刻），
-WHERE id=? AND claimed_at=0 AND delivered_at=0。成功 consumed=true，
-该行退出 pending，管理器 Prune 后续自然删已投递旧行；CAS 失败输出
-CLAIM_LOST 并以退出码 3 退出（回滚，不重试、不碰下一条）；
-无可领取 pending 时退出码 0 且 empty=true。
-不可逆边界：--claim 直接置 claimed+delivered 消耗一条，无法撤销。
-实测结论（2026-12-10 本机管理器，一次性会话行 3385）：消耗后目标会话
-结束长任务并终结，标记从未进 pane（两次读屏出现次数均为 0），该行
-逐字段未被管理器改动，pending 归零，message-status 由 delivered_at
-派生为 delivered。Prune 最终删除时机未实测，其他管理器版本未测。
+WHERE id=? AND claimed_at=0 AND delivered_at=0。成功 consumed=true、
+mode=consume，该行退出 pending；无可领取 pending 时退出码 0 且
+empty=true；CAS 未命中输出 CLAIM_LOST 退出码 3（回滚，不重试、
+不碰下一条）。不可逆：取回即清掉一条，无法撤销。
+实测结论（2026-12-10 本机 agent-manager 0.50.0，一次性会话行 3385）：
+消耗后目标会话结束长任务并终结，标记从未进 pane（两次读屏出现次数
+均为 0），该行逐字段未被管理器改动，pending 归零，message-status
+由 delivered_at 派生为 delivered。
+Prune 容器实测（2026-12-10，acceptance 副本库 + 隔离 HOME/TMUX_TMPDIR
+启动真实 0.50.0 二进制）：管理器启动数秒内删除 delivered_at 年龄
+超过保留门槛的行；四档探针（23h 存活、24h30m/26h/3d 被删）加细探针
+把门槛夹在 [24h-4s, 24h+7s)，与 24h 一致。运行中的 Prune 周期
+UNKNOWN：容器内空闲 4 分钟、sessions 查询后 20s 均未见删行（只在
+重启后数秒内见删行）；真实库只读观察见 >24h 行在数分钟内消失，
+精确周期未测。其他管理器版本未测。
 本命令禁止写
 dropped_at/read_at、禁止修改 body/fingerprint、禁止 DELETE 任何行、
 禁止代投递打字、禁止动 delivered_at!=0 的已投递行。"""
@@ -1090,18 +1099,6 @@ def count_pending(db_path, session_id):
         return int(row[0])
     except sqlite3.Error as exc:
         raise _DbError(f"count failed: {exc}") from exc
-    finally:
-        con.close()
-
-
-def peek_oldest(db_path, session_id):
-    """只读返回最旧一条 pending（dict），无则 None。不写库。"""
-    con = _ro_connect(db_path)
-    try:
-        row = con.execute(_SELECT_OLDEST_SQL, (session_id,)).fetchone()
-        return _row_to_dict(row) if row is not None else None
-    except sqlite3.Error as exc:
-        raise _DbError(f"peek failed: {exc}") from exc
     finally:
         con.close()
 
@@ -1197,18 +1194,13 @@ def _print_row_human(row, consumed, mode):
     print(f"claimed_at={row['claimed_at']}")
     print(f"consumed={'true' if consumed else 'false'}")
     print(f"mode={mode}")
-    if mode == "peek":
-        print(
-            "note=peek only; not consumed; "
-            "manager may still deliver this message natively"
-        )
-    else:
-        print(
-            "note=consumed via atomic CAS (claimed_at and delivered_at "
-            "set to the same time_ns); irreversible; measured 2026-12-10 "
-            "on this machine: manager did not re-deliver the consumed "
-            "row; other versions untested"
-        )
+    print(
+        "note=consumed via atomic CAS (claimed_at and delivered_at "
+        "set to the same time_ns); irreversible; measured 2026-12-10 "
+        "on this machine (0.50.0): manager did not re-deliver the "
+        "consumed row; Prune retention about 24h measured in an "
+        "isolated container, running period UNKNOWN"
+    )
     print(f"body={row['body']}")
 
 
@@ -1245,39 +1237,8 @@ def _receive_payload(session_id, db_path, mode, row, consumed):
 def _cmd_receive(args):
     db_path = resolve_state_db(getattr(args, "state_db", None))
     use_json = bool(getattr(args, "json", False))
-    mode = "claim" if args.claim else "peek"
+    mode = "consume"
     try:
-        if not args.claim:
-            row = peek_oldest(db_path, args.session_id)
-            if row is None:
-                if use_json:
-                    print(
-                        json.dumps(
-                            _receive_payload(
-                                args.session_id, db_path, mode, None, False
-                            ),
-                            ensure_ascii=False,
-                        )
-                    )
-                else:
-                    print(
-                        f"empty=true session_id={args.session_id} "
-                        f"consumed=false mode={mode}"
-                    )
-                return EXIT_OK
-            if use_json:
-                print(
-                    json.dumps(
-                        _receive_payload(
-                            args.session_id, db_path, mode, row, False
-                        ),
-                        ensure_ascii=False,
-                    )
-                )
-            else:
-                _print_row_human(row, consumed=False, mode=mode)
-            return EXIT_OK
-
         status, row, attempted_id = claim_oldest(db_path, args.session_id)
         if status == "empty":
             if use_json:
@@ -1377,12 +1338,13 @@ def register_inbox_subparsers(subparsers, parents=None):
     p_recv = subparsers.add_parser(
         "receive",
         parents=parents,
-        help="Peek (default) or atomically consume the oldest pending message",
+        help="Take the oldest pending message and clear it (consume one)",
         description=(
-            "取某会话最旧一条 pending 消息（ORDER BY id ASC LIMIT 1）。"
-            "默认只读 peek；--claim 原子消耗一条（同置 claimed+delivered）。"
+            "取回某会话最旧一条 pending 消息并清掉它"
+            "（ORDER BY id ASC LIMIT 1）：单事务内把最旧未领取 pending "
+            "原子消耗一条（同置 claimed_at 与 delivered_at），该行退出 pending。"
         ),
-        epilog=_PEEK_TEXT + "\n" + _EXIT_CODES_TEXT,
+        epilog=_RECEIVE_TEXT + "\n" + _EXIT_CODES_TEXT,
     )
     p_recv.add_argument("session_id", help="目标会话 ID")
     p_recv.add_argument(
@@ -1402,14 +1364,6 @@ def register_inbox_subparsers(subparsers, parents=None):
             action="store_true",
             help="以 JSON 输出（含 consumed/empty 与消息字段）",
         )
-    p_recv.add_argument(
-        "--claim",
-        action="store_true",
-        help=(
-            "原子消耗最旧一条未领取 pending（CAS 同置 claimed_at 与 "
-            "delivered_at，不可逆）；不带此项时为只读 peek，不消耗消息"
-        ),
-    )
     p_recv.set_defaults(func=_cmd_receive, handler=_cmd_receive)
 
 

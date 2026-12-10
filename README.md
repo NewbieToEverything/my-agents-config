@@ -163,7 +163,7 @@ agent-manager-cli audit   # 先跑一次只读审计，看积压和异常分类
 | `spawn-resume` | 对已创建的空会话再检查一次，就绪才发送一次任务。会话 ID 可写成位置参数，也可用 `--session-id`，二选一必填 |
 | `poll-status` | 查一次直属在途会话快照。定时器状态由原生 automation MCP 掌握，CLI 读不到，输出标注 `automation=UNKNOWN` 并给出核查步骤，不猜测 |
 | `inbox-count` | 只读计数：数某会话收件队列里 pending（已投递标记未置位）的消息条数 |
-| `receive` | 取某会话最旧一条 pending 消息。默认只读 peek，不消耗消息；加 `--claim` 才原子消耗最旧一条未领取 pending（同置 claimed+delivered），语义见下方安全不变式 |
+| `receive` | 取回某会话最旧一条 pending 并清掉它：单事务原子消耗最旧一条未领取 pending（同置 claimed+delivered），取一条清一条，语义见下方安全不变式 |
 
 派单与收件示例：
 
@@ -173,20 +173,19 @@ agent-manager-cli spawn --task-file <任务文件> --name <PLAN-WID-slug> \
 agent-manager-cli spawn-check <session-id>
 agent-manager-cli spawn-resume <session-id> --task-file <任务文件>
 agent-manager-cli inbox-count <session-id>
-agent-manager-cli receive <session-id>          # 只读 peek，不消耗
-agent-manager-cli receive <session-id> --claim  # 原子消耗最旧一条未领取 pending
+agent-manager-cli receive <session-id>          # 取回最旧一条 pending 并清掉它（消耗一条）
 ```
 
 ### 安全不变式
 
-- **精确 ID。** 所有释放操作只认会话列表里的精确 session ID。不按名称、进程名或共享 tmux/server 模糊匹配，不直接改 Manager 状态库（收件领取的 CAS 除外，见收件一条）。
+- **精确 ID。** 所有释放操作只认会话列表里的精确 session ID。不按名称、进程名或共享 tmux/server 模糊匹配，不直接改 Manager 状态库（收件取回清掉一条的 CAS 除外，见收件一条）。
 - **保护清单。** 以下会话永不自动释放：当前会话（self）、当前 ROOT、`main` / `main-*`、用户指定保留者（`--keep`）、Hermes、远程会话，以及状态为 `working` / `starting` / `waiting` 的会话。已归档仍运行但状态为 `working` 的会话默认跳过。加 `--allow-working-archived` 才纳入，调用方须先核实屏幕确实无活动。
 - **默认 dry-run。** `kill` 不加 `--execute` 时只是预览候选与跳过理由。它只查询会话列表，不调用任何 archive / kill。
 - **先 archive 后 kill，失败续跑。** `--execute` 时逐项先归档，回读确认 `archived=true` 后再终止进程，单项失败后继续处理剩余项。只归档不终止不算释放：归档只移出活动列表，进程要靠 kill 才释放，事后回读 `running=false` 才算完成。
 - **spawn 只透传一次。** `spawn`/`spawn-check`/`spawn-resume` 各调用一次统一启动门脚本 `spawn-worker.sh`，原样转发输出和退出码。不重试、不等待、不换渠道发任务。`spawn-resume` 仍未就绪时退出码 10 原样返回，下个巡检周期再由调用方续发。
 - **poll-status 只一发。** 本命令只读一次会话列表并打印分类，不建任何循环或定时。巡检定时器仍归原生 automation MCP。
-- **收件默认不消耗。** `receive` 默认是只读 peek：不写库，消息没被消耗，管理器仍可能原生投递该条。`inbox-count` 同样只读计数。
-- **领取原子消耗一条。** `receive --claim` 在单个事务（BEGIN IMMEDIATE，busy_timeout=5000）里选最旧一条未领取 pending（`delivered_at=0` 且 `claimed_at=0`），再执行单条 CAS：把 `claimed_at` 和 `delivered_at` 置为同一 `time.time_ns()`，谓词为 `id=? AND claimed_at=0 AND delivered_at=0`。成功即 `consumed=true`，该行退出 pending，管理器 Prune 后续自然删已投递旧行。CAS 未命中就回滚并以退出码 3 报 CLAIM_LOST，不重试、不碰下一条。消耗一条不可逆。实测结论（2026-12-10 本机管理器）：在一次性会话里入队一条唯一标记消息，`--claim` 消耗后 pending 归零；目标会话结束长任务并终结后，两次读屏标记出现次数均为 0（未被原生投递进 pane），该行逐字段未被管理器改动，状态由 `delivered_at` 派生为 delivered。Prune 的删除时机及其他管理器版本未实测。CLI 禁止写 `dropped_at`/`read_at`，禁止删行，禁止代投递打字，禁止改消息正文和指纹，禁止动 `delivered_at!=0` 的已投递行。
+- **收件取回即清掉一条。** `receive` 只有一个版本：取回某会话最旧一条 pending 并清掉它，取一条清一条。`inbox-count` 只读计数，不消耗。
+- **取回原子消耗一条。** `receive` 在单个事务（BEGIN IMMEDIATE，busy_timeout=5000）里选最旧一条未领取 pending（`delivered_at=0` 且 `claimed_at=0`），再执行单条原子 CAS：把 `claimed_at` 和 `delivered_at` 置为同一 `time.time_ns()`，谓词为 `id=? AND claimed_at=0 AND delivered_at=0`。成功即 `consumed=true`、`mode=consume`，该行退出 pending，等待管理器 Prune 删除。CAS 未命中就回滚并以退出码 3 报 CLAIM_LOST，不重试、不碰下一条。取回一条不可逆。无可领取 pending 时输出 `empty=true`，退出码 0。实测结论（2026-12-10 本机 agent-manager 0.50.0）：在一次性会话里入队一条唯一标记消息，`receive` 取回后 pending 归零；目标会话结束长任务并终结后，两次读屏标记出现次数均为 0（未被原生投递进 pane），该行逐字段未被管理器改动，状态由 `delivered_at` 派生为 delivered。Prune 容器实测（2026-12-10，acceptance 副本库加隔离 HOME/TMUX_TMPDIR 启动真实二进制）：管理器启动数秒内删除 `delivered_at` 年龄超过保留门槛的行；四档探针加细探针把门槛夹在 [24h−4s, 24h+7s)，与 24h 一致。运行中的 Prune 周期 UNKNOWN：容器空闲 4 分钟、sessions 查询后 20s 均未见删行；真实库只读观察见 >24h 行在数分钟内消失，精确周期未测。其他管理器版本未测。CLI 禁止写 `dropped_at`/`read_at`，禁止删行，禁止代投递打字，禁止改消息正文和指纹，禁止动 `delivered_at!=0` 的已投递行。
 
 ### 退出码
 
@@ -195,7 +194,7 @@ agent-manager-cli receive <session-id> --claim  # 原子消耗最旧一条未领
 | 0 | 成功 |
 | 1 | 运行失败，或部分成功（`kill` 有单项失败时仍处理完其余项；收件系含状态库缺失或 schema 不符） |
 | 2 | 参数错误（含 spawn-worker.sh 定位失败） |
-| 3 | CLAIM_LOST，仅 `receive --claim`：最旧一条已被他人领取，已回滚，未重试 |
+| 3 | CLAIM_LOST，`receive`：最旧一条已被他人取走，已回滚，未重试 |
 | 10 | PENDING，仅 `spawn` 系。会话已建但未就绪，任务未发送。用 `spawn-check` 复查，下个巡检周期用 `spawn-resume` 续发 |
 
 ### 与旧技能的关系
