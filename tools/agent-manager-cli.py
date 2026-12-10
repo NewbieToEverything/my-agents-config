@@ -1,83 +1,13 @@
 #!/usr/bin/env python3
-"""agent-manager-cli: Agent Manager 会话运维单文件 CLI (R8-AMCLI W04 集成).
-
-Single-file, standard-library-only CLI wrapping the local ``agent-manager``
-binary, ``clipbridge/tools/spawn-worker.sh`` and read-only access to the
-Manager ``state.db`` inbox queue.  Subcommands: ``audit``, ``kill``,
-``spawn``, ``spawn-check``, ``spawn-resume``, ``poll-status``,
-``inbox-count``, ``receive``.
-
-Global options (accepted before or after the subcommand; if the same
-global option is given both before and after the subcommand, the explicit
-subcommand-level (later) value wins):
-
-  --json                 machine-readable JSON output on stdout
-  --sessions-file <path> load sessions from a JSON file (a list, or
-                         {"sessions": [...]}) instead of calling am-bin;
-                         takes priority for the initial listing (tests)
-  --am-bin <path>        agent-manager executable (default:
-                         $AGENT_MANAGER_BIN or "agent-manager")
-  --version              print version
-
-Spawn locator order for spawn-worker.sh: ``--spawn-worker`` >
-``$AGENT_MANAGER_CLI_SPAWN_WORKER`` > ``$SPAWN_WORKER_SH`` >
-``~/projects/clipbridge/tools/spawn-worker.sh`` > ``./tools/spawn-worker.sh``.
-Each spawn command makes exactly one passthrough call (no retry, no sleep)
-and forwards stdout, stderr and exit code unchanged.
-
-``inbox-count`` / ``receive`` read ``session_inbox`` in the Manager
-state.db (``--state-db`` > ``$AGENT_MANAGER_STATE_DB`` > default path).
-``receive`` has a single version: take the oldest pending message and
-clear it -- one BEGIN IMMEDIATE transaction selects the oldest
-unclaimed pending row (delivered_at=0 and claimed_at=0) and a single
-CAS sets claimed_at and delivered_at to the same time_ns()
-(irreversible, consumed=true, mode="consume").  Measured 2026-12-10
-on this machine's manager (0.50.0) with a one-shot live row: after
-consumption the target session went idle/finished without the marker
-ever entering its pane (two screen reads, zero hits), the row was left
-field-for-field unchanged, pending dropped to 0 and message-status
-derived "delivered" from delivered_at.  Prune 保留门槛 24h（源码 owner.go）；
-清扫每 300 个 poller tick 执行一次（poller.go inboxPruneEvery=300），默认
-PollInterval=2s 时名义周期 600s（约10分钟），启动首遍 tick=0 即执行；poke
-触发的额外 pass 也计 tick，墙钟周期可短于 10 分钟；基于本机 upstream 源码 +
-容器/真实库实测相互印证（24h+5s 档被删、24h-5s 存活；真实库探针 120-150s
-窗口被删）。  Other manager versions untested.  It never sets
-dropped_at/read_at, never deletes rows, never touches
-body/fingerprint, never delivers by typing, never touches delivered rows.
-
-Data source: ``<am-bin> sessions --json``.
-
-Failure semantics for ``kill`` (also in ``kill --help``):
-
-  * Archive first, then kill: ``archive <id>`` -> read back
-    ``archived=true`` -> ``kill <id>`` -> read back ``running=false``/dead.
-  * If archive fails (or its readback does not confirm), that item is NOT
-    killed; the failure is recorded and remaining items still run.
-  * If kill fails, the item stays archived so it can be resumed: re-running
-    the same command re-processes only unfinished items.
-  * Any failed item makes the final exit code 1; all-done/skipped exits 0.
-  * Dry-run is the default: without ``--execute`` nothing is changed and,
-    with ``--sessions-file``, no am-bin call is made at all.
-
-Safety invariants (hard-coded): exact session IDs only (``--prefix`` only
-enumerates candidates by name/id prefix, each then handled exactly);
-protected sessions are always skipped (see ``protection_reason``); no
-``pkill``, no Manager state-DB edits (inbox claim CAS excepted, see
-``claim_oldest``), no name-pattern bulk kills.
-
-Historical background: ``archive`` alone does not end the process, so
-archived&&running sessions accumulated (117 live TUIs / ~15.9 GB measured
-2026-12).  Manager status can also be stale (a stuck ``working`` flag on
-an idle archived session), so ``audit`` and ``poll-status`` mark
-working-stale suspects UNKNOWN and ``kill --execute`` re-checks fresh
-state before acting.  ``poll-status`` is one-shot only: the fleet patrol
-timer stays with the native OpenCode automation MCP (``automation=UNKNOWN``).
-Idle-spin detection is out of scope.
+"""Single-file local Agent Manager CLI. See README and HARDENING.md.
+Inbox writes require a locally verified caller/instance binding and v0.50.0.
 """
-
 import argparse
 import json
 import os
+import re
+import stat
+import tempfile
 import shlex
 import sqlite3
 import subprocess
@@ -85,13 +15,13 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
-from urllib.parse import quote
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 TERMINATED = ("finished", "dead", "errored", "idle")
 ACTIVE_PROTECTED = ("working", "starting", "waiting")
 KNOWN_STATUSES = TERMINATED + ACTIVE_PROTECTED
+KILLABLE = ("finished", "dead", "errored")
 AM_TIMEOUT = 60
 
 KILL_FAILURE_TEXT = (
@@ -119,9 +49,12 @@ def normalize_row(s):
         "id": str(s.get("id") or s.get("session_id") or s.get("sessionId") or ""),
         "name": s.get("name") or "",
         "status": s.get("status") or "",
-        "running": bool(s.get("running")) if "running" in s else False,
-        "archived": bool(s.get("archived")) if "archived" in s else False,
-        "self": bool(s.get("self")) if "self" in s else False,
+        "running": _truthy(s.get("running")),
+        "complete_flags": all(type(s.get(k)) is bool for k in ("running", "archived")),
+        "tool": str(s.get("tool") or ""),
+        "role": str(s.get("role") or ""),
+        "archived": _truthy(s.get("archived")) if "archived" in s else False,
+        "self": _truthy(s.get("self")) if "self" in s else False,
         "remote": _truthy(s.get("remote")) if "remote" in s else False,
     }
 
@@ -155,8 +88,8 @@ def run_am(am_bin, argv):
     cmd = shlex.split(am_bin) + list(argv) if am_bin else list(argv)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=AM_TIMEOUT)
-    except FileNotFoundError as exc:
-        raise AmError("am-bin not found: %s (%s)" % (am_bin, exc))
+    except OSError as exc:
+        raise AmError("cannot run am-bin: %s (%s)" % (am_bin, exc))
     except subprocess.TimeoutExpired:
         raise AmError("am-bin call timed out after %ss: %s" % (AM_TIMEOUT, " ".join(cmd)))
     data = None
@@ -185,13 +118,8 @@ def load_initial(sessions_file, am_bin):
 
 
 def fetch_fresh(sessions_file, am_bin):
-    """Re-fetch before acting: am-bin first, sessions-file as fallback."""
-    try:
-        return fetch_sessions(am_bin)
-    except AmError:
-        if sessions_file:
-            return load_sessions_file(sessions_file)
-        raise
+    """Never use an offline snapshot for a mutation."""
+    return fetch_sessions(am_bin)
 
 
 def find_row(rows, sid):
@@ -202,35 +130,18 @@ def find_row(rows, sid):
 
 
 def _row_confirms(row, kind):
-    if row is None:
+    if row is None or not row.get("complete_flags"):
         return False
     if kind == "archive":
         return row.get("archived") is True
-    return row.get("running") is False or row.get("status") == "dead"
+    return row.get("running") is False and row.get("status") == "dead"
 
 
 def verify_after(sessions_file, am_bin, sid, kind, cmd_data):
-    """Readback confirmation: fresh sessions, then sessions-file, then the
-    mutating command's own JSON output (only if it explicitly confirms)."""
     try:
-        if _row_confirms(find_row(fetch_sessions(am_bin), sid), kind):
-            return True
+        return _row_confirms(find_row(fetch_sessions(am_bin), sid), kind)
     except AmError:
-        pass
-    if sessions_file:
-        try:
-            if _row_confirms(find_row(load_sessions_file(sessions_file), sid), kind):
-                return True
-        except AmError:
-            pass
-    if isinstance(cmd_data, dict):
-        payload = cmd_data.get("session") if isinstance(cmd_data.get("session"), dict) else cmd_data
-        if kind == "archive" and payload.get("archived") is True:
-            return True
-        if kind == "kill" and (payload.get("running") is False or payload.get("status") == "dead"
-                               or payload.get("killed") == sid or payload.get("killed") is True):
-            return True
-    return False
+        return False
 
 
 def emit_error(args, command, message):
@@ -331,13 +242,17 @@ def cmd_audit(args):
 def protection_reason(row, keep_ids, allow_working_archived):
     """Return (reason_or_None, stale_override). Reason means: SKIP."""
     sid, name, status = row["id"], row["name"], row["status"]
+    if not row.get("complete_flags"):
+        return ("protected: missing/invalid state flags", False)
+    if row.get("role", "").lower() == "root":
+        return ("protected: root role", False)
     if sid in keep_ids:
         return ("protected: --keep", False)
     if row.get("self"):
         return ("protected: self=true", False)
     if name == "main" or name.startswith("main-"):
         return ("protected: main/main-*", False)
-    if "hermes" in name.lower():
+    if "hermes" in name.lower() or "hermes" in row.get("tool", "").lower():
         return ("protected: hermes", False)
     if "::" in sid:
         return ("protected: remote session id (contains '::')", False)
@@ -355,7 +270,7 @@ def eligibility(row, keep_ids, allow_working_archived):
     reason, stale = protection_reason(row, keep_ids, allow_working_archived)
     if reason:
         return (False, reason, False)
-    if row["status"] not in TERMINATED and not stale:
+    if row["status"] not in KILLABLE and not stale:
         return (False, "not terminated (status=%s)" % (row["status"] or "UNKNOWN"), stale)
     return (True, None, stale)
 
@@ -379,8 +294,7 @@ def build_candidates(rows, ids, prefix, keep_ids, allow_working_archived):
                 candidate_ids.append(r["id"])
     if not ids and not prefix:
         # No selector: enumerate every session as a candidate (dry-run by
-        # default; --execute still applies protections + terminated checks
-        # per item). Prefer --prefix for scoped closeout runs.
+        # default). --execute requires an explicit selector.
         for r in rows:
             if r["id"] and r["id"] not in seen:
                 seen.add(r["id"])
@@ -435,7 +349,7 @@ def execute_item(item, args, keep_ids):
         item["action"] = "SKIP"
         item["reason"] = "recheck: %s" % reason
         return
-    if row["status"] not in TERMINATED and not stale:
+    if row["status"] not in KILLABLE and not stale:
         item["result"] = "skipped"
         item["action"] = "SKIP"
         item["reason"] = "recheck: not terminated (status=%s)" % (row["status"] or "UNKNOWN")
@@ -463,6 +377,19 @@ def execute_item(item, args, keep_ids):
             return  # unconfirmed archive: do NOT kill this item
         item["archived"] = True
 
+    # Fresh state after archive, immediately before irreversible kill.
+    try:
+        latest = find_row(fetch_sessions(args.am_bin), sid)
+    except AmError as exc:
+        item.update(result="failed", error=f"pre-kill recheck failed: {exc}")
+        return
+    if latest is None or not latest["archived"]:
+        item.update(result="failed", error="pre-kill archive not confirmed")
+        return
+    ok, reason, _ = eligibility(latest, keep_ids, args.allow_working_archived)
+    if not ok:
+        item.update(result="skipped", action="SKIP", reason=f"pre-kill: {reason}")
+        return
     rc, data, out, err = run_am(args.am_bin, ["kill", sid, "--json"])
     item["steps"].append("kill")
     if rc != 0:
@@ -479,12 +406,25 @@ def execute_item(item, args, keep_ids):
 
 
 def cmd_kill(args):
+    root_id = os.environ.get("AGENT_MANAGER_CLI_ROOT_ID", "")
+    caller_id = os.environ.get("AGENT_MANAGER_CLI_CALLER_ID", "")
+    if args.execute:
+        if not args.ids and not args.prefix:
+            return emit_error(args, "kill", "--execute requires exact IDs or --prefix")
+        if args.sessions_file:
+            return emit_error(args, "kill", "--execute forbids --sessions-file")
+        if not root_id or not caller_id:
+            return emit_error(args, "kill", "verified ROOT and caller bindings required")
+        if args.allow_working_archived and (args.prefix or not args.ids):
+            return emit_error(args, "kill", "working override requires explicit IDs only")
     try:
         rows = load_initial(args.sessions_file, args.am_bin)
     except AmError as exc:
         return emit_error(args, "kill", str(exc))
 
-    keep_ids = set(args.keep or [])
+    if args.execute and (not find_row(rows, root_id) or not find_row(rows, caller_id)):
+        return emit_error(args, "kill", "ROOT/caller not found in live instance")
+    keep_ids = set(args.keep or []) | {v for v in (root_id, caller_id) if v}
     items = build_candidates(rows, args.ids, args.prefix, keep_ids,
                               args.allow_working_archived)
 
@@ -500,7 +440,10 @@ def cmd_kill(args):
                 item["steps"] = []
                 item["error"] = "not found in sessions"
                 continue
-            execute_item(item, args, keep_ids)
+            try:
+                execute_item(item, args, keep_ids)
+            except AmError as exc:
+                item.update(result="failed", error=str(exc))
     else:
         for item in items:
             item["steps"] = ["archive", "kill"] if item["action"] == "archive+kill" else []
@@ -562,7 +505,7 @@ SESSIONS_TIMEOUT = 60
 
 _SPAWN_WORKER_SEARCH_ORDER = (
     "--spawn-worker > AGENT_MANAGER_CLI_SPAWN_WORKER > SPAWN_WORKER_SH > "
-    "~/projects/clipbridge/tools/spawn-worker.sh > ./tools/spawn-worker.sh"
+    "~/projects/clipbridge/tools/spawn-worker.sh"
 )
 
 
@@ -578,8 +521,7 @@ def resolve_spawn_worker(explicit=None, environ=None, home=None, cwd=None):
     """Locate ``spawn-worker.sh`` in the fixed search order.
 
     Order: ``--spawn-worker`` value, ``AGENT_MANAGER_CLI_SPAWN_WORKER`` then
-    ``SPAWN_WORKER_SH`` environment variables, ``~/projects/clipbridge/tools/spawn-worker.sh``, then
-    ``./tools/spawn-worker.sh`` relative to the current directory.
+    ``SPAWN_WORKER_SH`` environment variables, then the fixed home path.
 
     An explicitly configured value (parameter or environment) that does
     not point at an existing file is an error, never a silent fallback
@@ -588,7 +530,6 @@ def resolve_spawn_worker(explicit=None, environ=None, home=None, cwd=None):
     """
     env = os.environ if environ is None else environ
     resolved_home = Path.home() if home is None else Path(home)
-    resolved_cwd = Path.cwd() if cwd is None else Path(cwd)
 
     for label, value in (
         ("--spawn-worker", explicit),
@@ -606,7 +547,6 @@ def resolve_spawn_worker(explicit=None, environ=None, home=None, cwd=None):
 
     for candidate in (
         resolved_home / "projects/clipbridge/tools/spawn-worker.sh",
-        resolved_cwd / "tools/spawn-worker.sh",
     ):
         if candidate.is_file():
             return candidate
@@ -843,8 +783,7 @@ def _add_spawn_worker_argument(parser):
         help=(
             "path to spawn-worker.sh; overrides "
             "$AGENT_MANAGER_CLI_SPAWN_WORKER, then $SPAWN_WORKER_SH, then "
-            "~/projects/clipbridge/tools/spawn-worker.sh, then "
-            "./tools/spawn-worker.sh relative to cwd"
+            "~/projects/clipbridge/tools/spawn-worker.sh"
         ),
     )
 
@@ -944,210 +883,219 @@ def register_spawn_subparsers(subparsers, parents=None):
 
 # --------------------------------------------------------------- inbox (W05)
 
-# 管理器二进制内自带 SQL（ROOT 提取，本文件复核 schema 一致）。
-_COUNT_SQL = (
-    "SELECT COUNT(*) FROM session_inbox "
-    "WHERE session_id = ? AND delivered_at = 0"
-)
-# receive 取回并清掉：选最旧未领取 pending（delivered_at=0 且 claimed_at=0）。
-_SELECT_OLDEST_CLAIMABLE_SQL = (
-    "SELECT id, sender_id, sender_name, sent_at, claimed_at, body "
-    "FROM session_inbox "
-    "WHERE session_id = ? AND delivered_at = 0 AND claimed_at = 0 "
-    "ORDER BY id ASC LIMIT 1"
-)
-# 单条 CAS：把管理器已证实的 claim 守卫（claimed_at=? 未领取未投递才可置）
-# 与投递完成置 delivered_at 合并为一次原子消耗（用户拍板）。claimed_at 与
-# delivered_at 写同一 now_ns；禁止写 dropped_at/read_at（保持 0）。
-# 2026-12-10 实弹（一次性会话行 3385）：消耗后标记未进 pane、行未被改动，
-# 结论见 _RECEIVE_TEXT。
-_CLAIM_SQL = (
-    "UPDATE session_inbox SET claimed_at = ?, delivered_at = ? "
-    "WHERE id = ? AND claimed_at = 0 AND delivered_at = 0"
-)
-_SCHEMA_SQL = (
-    "SELECT name FROM sqlite_master "
-    "WHERE type = 'table' AND name = 'session_inbox'"
-)
-_REQUIRED_COLUMNS = {
-    "id",
-    "session_id",
-    "sender_id",
-    "sender_name",
-    "body",
-    "fingerprint",
-    "sent_at",
-    "claimed_at",
-    "delivered_at",
-    "read_at",
-    "dropped_at",
-}
-
-EXIT_OK = 0
-EXIT_ERROR = 1
-EXIT_USAGE = 2
-EXIT_CLAIM_LOST = 3
-
+# Supported schemas: v0.50.0 writes only; main submitted-state count only.
+_REQUIRED_COLUMNS = {"id", "session_id", "sender_id", "sender_name", "body",
+                     "fingerprint", "sent_at", "claimed_at", "delivered_at",
+                     "read_at", "dropped_at"}
+_SUBMITTED_COLUMNS = _REQUIRED_COLUMNS | {"submitted_at", "unsubmitted_at"}
+_CLAIM_SQL = ("UPDATE session_inbox SET claimed_at = ?, delivered_at = ? "
+              "WHERE id = ? AND claimed_at = 0 AND delivered_at = 0 AND session_id = ? AND dropped_at = 0 AND read_at = 0")
+EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CLAIM_LOST = range(4)
 _DEFAULT_STATE_DB = Path("~/.config/agent-manager/state.db")
-
-_EXIT_CODES_TEXT = """\
-退出码：0=成功（含无 pending 的 empty=true、计数为 0）；
-1=状态库缺失/schema 不含 session_inbox/数据库错误；
-2=参数用法错误（argparse）；
-3=CLAIM_LOST（receive：最旧可领取 pending 行的 CAS 未命中
-（已被他人取走），已 ROLLBACK，未重试、未碰下一条）。"""
-
-_RECEIVE_TEXT = """\
-取回并清掉：receive 只有一个版本。取某会话最旧一条 pending 并清掉它：
-单事务 BEGIN IMMEDIATE（busy_timeout=5000）内选最旧未领取 pending 行
-（delivered_at=0 且 claimed_at=0，ORDER BY id LIMIT 1），执行单条原子 CAS：
-SET claimed_at=delivered_at=time.time_ns()（同一时刻），
-WHERE id=? AND claimed_at=0 AND delivered_at=0。成功 consumed=true、
-mode=consume，该行退出 pending；无可领取 pending 时退出码 0 且
-empty=true；CAS 未命中输出 CLAIM_LOST 退出码 3（回滚，不重试、
-不碰下一条）。不可逆：取回即清掉一条，无法撤销。
-实测结论（2026-12-10 本机 agent-manager 0.50.0，一次性会话行 3385）：
-消耗后目标会话结束长任务并终结，标记从未进 pane（两次读屏出现次数
-均为 0），该行逐字段未被管理器改动，pending 归零，message-status
-由 delivered_at 派生为 delivered。
-Prune 保留门槛 24h（源码 owner.go）；清扫每 300 个 poller tick 执行一次
-（poller.go inboxPruneEvery=300），默认 PollInterval=2s 时名义周期 600s
-（约10分钟），启动首遍 tick=0 即执行；poke 触发的额外 pass 也计 tick，
-墙钟周期可短于 10 分钟；基于本机 upstream 源码 + 容器/真实库实测相互
-印证（24h+5s 档被删、24h-5s 存活；真实库探针 120-150s 窗口被删）。
-其他管理器版本未测。
-本命令禁止写
-dropped_at/read_at、禁止修改 body/fingerprint、禁止 DELETE 任何行、
-禁止代投递打字、禁止动 delivered_at!=0 的已投递行。"""
-
-_COUNT_TEXT = """\
-只读计数：用管理器原查询统计 delivered_at=0 的 pending 行数
-（已 claim 但未 delivered 仍算 pending）。本命令从不写库。"""
 
 
 class _DbError(Exception):
-    """状态库缺失、schema 不符或数据库错误（退出码 1）。"""
+    pass
 
 
 def resolve_state_db(explicit=None):
-    """解析状态库路径：--state-db > $AGENT_MANAGER_STATE_DB > 默认路径。"""
-    if explicit:
-        return Path(explicit).expanduser()
-    env_value = os.environ.get("AGENT_MANAGER_STATE_DB")
-    if env_value:
-        return Path(env_value).expanduser()
-    return _DEFAULT_STATE_DB.expanduser()
+    return Path(explicit or os.environ.get("AGENT_MANAGER_STATE_DB") or
+                _DEFAULT_STATE_DB).expanduser().resolve()
 
 
-def _ensure_db_file(db_path):
+def _bound_db(args):
+    """Local launcher must bind actual instance and caller; no guessed writes."""
+    bound = os.environ.get("AGENT_MANAGER_STATE_DB")
+    caller = os.environ.get("AGENT_MANAGER_CLI_CALLER_ID")
+    if not bound or not caller or caller != args.session_id:
+        raise _DbError("receive requires launcher-bound state DB and matching caller ID")
+    path = resolve_state_db(args.state_db)
+    if path != Path(bound).expanduser().resolve():
+        raise _DbError("explicit state DB conflicts with caller instance")
+    return path
+
+
+def _check_version(am_bin):
+    rc, _, out, err = run_am(am_bin, ["--version"])
+    # Strict full-line match: no dev builds, suffixes or unknown versions.
+    if rc or not re.fullmatch(r"(?:agent-manager(?: version)?\s+)?v?0\.50\.0", out.strip(), re.I):
+        raise _DbError("receive write disabled: unsupported Agent Manager version: " +
+                       (out.strip() or err.strip())[:160])
+
+
+def _connect(db_path, mode):
     if not db_path.is_file():
         raise _DbError(f"state_db not found: {db_path}")
+    return sqlite3.connect(db_path.resolve().as_uri() + "?mode=" + mode,
+                           uri=True, timeout=5.0, isolation_level=None)
 
 
-def _ro_connect(db_path):
-    """只读打开（mode=ro URI，不创建新库）并核对 schema。"""
-    _ensure_db_file(db_path)
-    uri = "file:" + quote(str(db_path.resolve()), safe="/") + "?mode=ro"
+def _schema(con, write=False):
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_inbox'").fetchone():
+        raise _DbError("session_inbox table not found")
+    info = con.execute("PRAGMA table_info(session_inbox)").fetchall()
+    columns = {r[1] for r in info}
+    if columns not in (_REQUIRED_COLUMNS, _SUBMITTED_COLUMNS):
+        raise _DbError("unsupported session_inbox schema: " + ",".join(sorted(columns)))
+    if write:
+        expected = {k: ("TEXT" if k in {"session_id", "sender_id", "sender_name", "body", "fingerprint"} else "INTEGER") for k in _REQUIRED_COLUMNS}
+        if columns != _REQUIRED_COLUMNS or any(r[2].upper() != expected[r[1]] for r in info):
+            raise _DbError("receive write disabled: unsupported schema")
+        if not any(r[1] == "id" and r[5] == 1 for r in info) or con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name='session_inbox'"
+        ).fetchone():
+            raise _DbError("receive write disabled: unexpected key or trigger")
+    return columns
+
+
+def count_details(db_path, session_id):
+    con = _connect(db_path, "ro")
     try:
-        con = sqlite3.connect(uri, uri=True, timeout=5.0)
-    except sqlite3.Error as exc:
-        raise _DbError(f"cannot open state_db read-only: {db_path} ({exc})") from exc
-    try:
-        row = con.execute(_SCHEMA_SQL).fetchone()
-        if row is None:
-            raise _DbError(
-                f"session_inbox table not found in state_db: {db_path}"
-            )
-        columns = {
-            r[1] for r in con.execute("PRAGMA table_info(session_inbox)")
-        }
-        missing = sorted(_REQUIRED_COLUMNS - columns)
-        if missing:
-            raise _DbError(
-                "session_inbox missing columns "
-                f"{','.join(missing)} in state_db: {db_path}"
-            )
-    except _DbError:
-        con.close()
-        raise
-    except sqlite3.Error as exc:
-        con.close()
-        raise _DbError(f"cannot read schema of state_db: {db_path} ({exc})") from exc
-    return con
-
-
-def _row_to_dict(row):
-    return {
-        "id": row[0],
-        "sender_id": row[1],
-        "sender_name": row[2],
-        "sent_at": row[3],
-        "claimed_at": row[4],
-        "body": row[5],
-    }
-
-
-def count_pending(db_path, session_id):
-    """只读返回该会话 pending 数（delivered_at=0，管理器原口径）。"""
-    con = _ro_connect(db_path)
-    try:
-        row = con.execute(_COUNT_SQL, (session_id,)).fetchone()
-        return int(row[0])
-    except sqlite3.Error as exc:
-        raise _DbError(f"count failed: {exc}") from exc
+        con.execute("BEGIN")
+        columns = _schema(con)
+        submitted = " OR submitted_at != 0" if columns == _SUBMITTED_COLUMNS else ""
+        rows = con.execute("SELECT claimed_at, delivered_at" +
+            (", submitted_at" if submitted else ", 0") +
+            " FROM session_inbox WHERE session_id=? AND (delivered_at=0" + submitted +
+            ") ORDER BY id", (session_id,)).fetchall()
+        # Only the contiguous unclaimed prefix is claimable; never skip the head.
+        n = 0
+        for row in rows:
+            if any(row):
+                break
+            n += 1
+        return {"pending": len(rows), "claimable": n,
+                "claimed_pending": sum(r[0] != 0 or r[2] != 0 for r in rows),
+                "write_schema_supported": not bool(submitted)}
     finally:
         con.close()
 
 
-def claim_oldest(db_path, session_id):
-    """恰好执行一次原子消耗（claim+delivered 同置一条）。
+def count_pending(db_path, session_id):
+    return count_details(db_path, session_id)["pending"]
 
-    返回 (status, row_dict_or_None, attempted_id_or_None)，
-    status 为 "claimed" / "empty" / "claim_lost"。
-    先以只读连接核对 schema，再读写连接在 BEGIN IMMEDIATE 事务内
-    选最旧未领取 pending（delivered_at=0 且 claimed_at=0）并执行单条
-    CAS（claimed_at 与 delivered_at 写同一 now_ns）；不重试，
-    不写 dropped_at/read_at，不动已投递行。
-    """
-    # 第一阶段：只读核对 schema（含 session_inbox 与必需列）。
-    con_ro = _ro_connect(db_path)
-    con_ro.close()
 
-    _ensure_db_file(db_path)
+def _receipt_dir(db_path, create=False):
+    # Per-instance sidecar; no schema changes. Directory must be private.
+    path = db_path.parent / (db_path.name + ".amcli-receipts")
+    if create:
+        try:
+            path.mkdir(mode=0o700)
+            _sync_dir(path.parent)
+        except FileExistsError:
+            pass
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise _DbError("receipt directory must be owner-only, non-symlink: " + str(path))
+    return path
+
+
+def _sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        con = sqlite3.connect(
-            str(db_path.resolve()), timeout=5.0, isolation_level=None
-        )
-    except sqlite3.Error as exc:
-        raise _DbError(
-            f"cannot open state_db for claim: {db_path} ({exc})"
-        ) from exc
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _save_receipt(path, record):
+    # Atomic replacement and durable directory entry. tempfile creates 0600.
+    fd, tmp = tempfile.mkstemp(prefix=".prepare-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(record, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        _sync_dir(path.parent)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _db_identity(db_path):
+    st = db_path.stat()
+    return [str(db_path.resolve()), st.st_dev, st.st_ino]
+
+
+def claim_oldest(db_path, session_id):
+    """Internal primitive; public CLI checks local caller and binary first."""
+    if not db_path.is_file():
+        raise _DbError(f"state_db not found: {db_path}")
+    identity = _db_identity(db_path)
+    con = _connect(db_path, "rw")
     try:
         con.execute("PRAGMA busy_timeout=5000")
+        con.execute("PRAGMA synchronous=FULL")
         con.execute("BEGIN IMMEDIATE")
-        row = con.execute(_SELECT_OLDEST_CLAIMABLE_SQL, (session_id,)).fetchone()
+        _schema(con, write=True)
+        if _db_identity(db_path) != identity:
+            raise _DbError("database identity changed; refusing consumption")
+        if not con.execute("SELECT 1 FROM sessions WHERE id=? AND archived=0", (session_id,)).fetchone():
+            raise _DbError("caller missing or archived in bound database")
+        row = con.execute("SELECT id,sender_id,sender_name,sent_at,claimed_at,body,fingerprint,dropped_at,read_at "
+                          "FROM session_inbox WHERE session_id=? AND delivered_at=0 ORDER BY id LIMIT 1",
+                          (session_id,)).fetchone()
         if row is None:
-            con.execute("ROLLBACK")
             return "empty", None, None
-        attempted_id = row[0]
-        now_ns = time.time_ns()
-        cur = con.execute(_CLAIM_SQL, (now_ns, now_ns, attempted_id))
-        if cur.rowcount == 1:
-            con.execute("COMMIT")
-            result = _row_to_dict(row)
-            result["claimed_at"] = now_ns
-            result["delivered_at"] = now_ns
-            return "claimed", result, attempted_id
-        # rowcount != 1：该行已被他人 claim，CAS 未命中。
-        con.execute("ROLLBACK")
-        return "claim_lost", None, attempted_id
-    except sqlite3.Error as exc:
-        try:
-            if con.in_transaction:
-                con.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
-        raise _DbError(f"claim failed: {exc}") from exc
+        if row[7] != 0 or row[8] != 0:
+            raise _DbError("unexpected dropped/read state on queue head")
+        if row[4] != 0:
+            return "blocked", None, row[0]
+        stamp = time.time_ns()
+        result = dict(zip(("id", "sender_id", "sender_name", "sent_at", "claimed_at", "body", "fingerprint"), row))
+        result.update(claimed_at=stamp, delivered_at=stamp)
+        cur = con.execute(_CLAIM_SQL, (stamp, stamp, row[0], session_id))
+        if cur.rowcount != 1:
+            return "claim_lost", None, row[0]
+        record = {"database": identity, "session_id": session_id,
+                  "message": result, "committed": False}
+        receipt = _receipt_dir(db_path, create=True) / f"{row[0]}-{stamp}.json"
+        _save_receipt(receipt, record)  # if this fails, native transaction rolls back
+        if _db_identity(db_path) != identity:
+            raise _DbError("database identity changed before commit")
+        con.execute("COMMIT")
+        record["committed"] = True
+        _save_receipt(receipt, record)  # if this fails, prepared record remains recoverable
+        result["receipt_id"] = receipt.stem
+        result.pop("fingerprint")
+        return "claimed", result, row[0]
+    finally:
+        # Closing an uncommitted SQLite transaction rolls it back.
+        con.close()
+
+
+def recover_receipts(db_path, session_id, receipt_id):
+    """Explicit recovery, no native write or implicit duplicate delivery."""
+    try:
+        directory = _receipt_dir(db_path)
+    except FileNotFoundError:
+        return []
+    if receipt_id != "list" and not re.fullmatch(r"[0-9]+-[0-9]+", receipt_id):
+        raise _DbError("invalid receipt ID")
+    files = sorted(directory.glob("[0-9]*.json")) if receipt_id == "list" else [directory / (receipt_id + ".json")]
+    con = _connect(db_path, "ro")
+    try:
+        output = []
+        for path in files:
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+                raise _DbError("unsafe receipt file: " + str(path))
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if record["session_id"] != session_id or record["database"] != _db_identity(db_path):
+                continue
+            msg = record["message"]
+            row = con.execute("SELECT claimed_at,delivered_at,fingerprint FROM session_inbox WHERE id=? AND session_id=?", (msg["id"], session_id)).fetchone()
+            confirmed = row == (msg["claimed_at"], msg["delivered_at"], msg["fingerprint"])
+            if row is None:
+                status = "committed_history" if record["committed"] else "ambiguous_missing"
+            else:
+                status = "confirmed" if confirmed else "not_confirmed"
+            entry = {"receipt_id": path.stem, "id": msg["id"], "status": status}
+            if receipt_id != "list" and status in ("confirmed", "committed_history"):
+                entry.update({k: v for k,v in msg.items() if k != "fingerprint"})
+            output.append(entry)
+        return output
     finally:
         con.close()
 
@@ -1158,215 +1106,54 @@ def _fail(message):
 
 
 def _cmd_inbox_count(args):
-    db_path = resolve_state_db(getattr(args, "state_db", None))
     try:
-        pending = count_pending(db_path, args.session_id)
-    except _DbError as exc:
+        db_path = resolve_state_db(args.state_db)
+        result = dict(session_id=args.session_id, state_db=str(db_path), **count_details(db_path, args.session_id))
+        print(json.dumps(result, ensure_ascii=False) if args.json else
+              " ".join(f"{k}={v}" for k,v in result.items()))
+        return EXIT_OK
+    except (_DbError, sqlite3.Error, OSError) as exc:
         return _fail(str(exc))
-    if getattr(args, "json", False):
-        print(
-            json.dumps(
-                {
-                    "session_id": args.session_id,
-                    "pending": pending,
-                    "state_db": str(db_path),
-                },
-                ensure_ascii=False,
-            )
-        )
-    else:
-        print(
-            f"session_id={args.session_id} pending={pending} "
-            f"state_db={db_path}"
-        )
-    return EXIT_OK
-
-
-def _print_row_human(row, consumed, mode):
-    print(f"id={row['id']}")
-    print(f"sender_id={row['sender_id']}")
-    print(f"sender_name={row['sender_name']}")
-    print(f"sent_at={row['sent_at']}")
-    print(f"claimed_at={row['claimed_at']}")
-    print(f"consumed={'true' if consumed else 'false'}")
-    print(f"mode={mode}")
-    print(
-        "note=consumed via atomic CAS (claimed_at and delivered_at "
-        "set to the same time_ns); irreversible; measured 2026-12-10 "
-        "on this machine (0.50.0): manager did not re-deliver the "
-        "consumed row; Prune retention 24h (owner.go); sweep every "
-        "300 poller ticks (inboxPruneEvery=300), nominal 600s (~10 min) "
-        "at default PollInterval=2s, first pass tick=0 at startup; "
-        "poke-triggered extra passes also count as ticks, so the "
-        "wall-clock period can be shorter than 10 min; corroborated by "
-        "local upstream source plus container/real-DB probes "
-        "(24h+5s deleted, 24h-5s survived; real-DB probe deleted in "
-        "120-150s window)"
-    )
-    print(f"body={row['body']}")
-
-
-def _receive_payload(session_id, db_path, mode, row, consumed):
-    if row is None:
-        return {
-            "session_id": session_id,
-            "empty": True,
-            "consumed": False,
-            "mode": mode,
-            "id": None,
-            "sender_id": None,
-            "sender_name": None,
-            "sent_at": None,
-            "claimed_at": None,
-            "body": None,
-            "state_db": str(db_path),
-        }
-    return {
-        "session_id": session_id,
-        "empty": False,
-        "consumed": consumed,
-        "mode": mode,
-        "id": row["id"],
-        "sender_id": row["sender_id"],
-        "sender_name": row["sender_name"],
-        "sent_at": row["sent_at"],
-        "claimed_at": row["claimed_at"],
-        "body": row["body"],
-        "state_db": str(db_path),
-    }
 
 
 def _cmd_receive(args):
-    db_path = resolve_state_db(getattr(args, "state_db", None))
-    use_json = bool(getattr(args, "json", False))
-    mode = "consume"
     try:
-        status, row, attempted_id = claim_oldest(db_path, args.session_id)
-        if status == "empty":
-            if use_json:
-                print(
-                    json.dumps(
-                        _receive_payload(
-                            args.session_id, db_path, mode, None, False
-                        ),
-                        ensure_ascii=False,
-                    )
-                )
-            else:
-                print(
-                    f"empty=true session_id={args.session_id} "
-                    f"consumed=false mode={mode}"
-                )
+        db_path = _bound_db(args)
+        if args.recover is not None:
+            print(json.dumps(recover_receipts(db_path, args.session_id, args.recover), ensure_ascii=False), flush=True)
             return EXIT_OK
-        if status == "claim_lost":
-            if use_json:
-                print(
-                    json.dumps(
-                        {
-                            "session_id": args.session_id,
-                            "empty": False,
-                            "consumed": False,
-                            "mode": mode,
-                            "status": "CLAIM_LOST",
-                            "claim_lost": True,
-                            "id": attempted_id,
-                            "state_db": str(db_path),
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-            else:
-                print("CLAIM_LOST")
-                print(f"session_id={args.session_id}")
-                print(f"id={attempted_id}")
-                print("consumed=false")
-                print(f"mode={mode}")
-                print(
-                    "note=oldest claimable pending row CAS missed "
-                    "(already claimed); rolled back, no retry, "
-                    "next row untouched"
-                )
-            return EXIT_CLAIM_LOST
-        # status == "claimed"
-        if use_json:
-            print(
-                json.dumps(
-                    _receive_payload(
-                        args.session_id, db_path, mode, row, True
-                    ),
-                    ensure_ascii=False,
-                )
-            )
-        else:
-            _print_row_human(row, consumed=True, mode=mode)
-        return EXIT_OK
-    except _DbError as exc:
-        return _fail(str(exc))
+        _check_version(args.am_bin)
+        status, row, attempted_id = claim_oldest(db_path, args.session_id)
+        result = dict(session_id=args.session_id, state_db=str(db_path), mode="consume",
+                      status=status.upper(), empty=status == "empty", blocked=status == "blocked",
+                      consumed=status == "claimed", claim_lost=status == "claim_lost", id=attempted_id)
+        if row:
+            result.update(row)
+        # JSON is recommended for agent use. Escape control characters in human values.
+        print(json.dumps(result, ensure_ascii=False) if args.json else "\n".join(
+            f"{k}={json.dumps(v, ensure_ascii=False) if isinstance(v, (bool, type(None))) or (isinstance(v,str) and any(ord(c)<32 or ord(c)==127 for c in v)) else v}"
+            for k,v in result.items()), flush=True)
+        return EXIT_CLAIM_LOST if status == "claim_lost" else EXIT_OK
+    except (_DbError, AmError, sqlite3.Error, OSError, ValueError, KeyError) as exc:
+        return _fail(str(exc) + "; if consumption may have committed, inspect receive --recover")
 
 
 def register_inbox_subparsers(subparsers, parents=None):
-    """把 inbox-count 与 receive 两个子命令注册到给定的 subparsers 上。
-
-    ``parents`` 非空（W04 顶层集成）时 --json 由全局 common 提供，不重复定义。
-    """
     parents = parents or []
-    p_count = subparsers.add_parser(
-        "inbox-count",
-        parents=parents,
-        help="Count pending session_inbox messages for a session (read-only)",
-        description="只读计数某会话 session_inbox 中 pending（delivered_at=0）行数。",
-        epilog=_COUNT_TEXT + "\n" + _EXIT_CODES_TEXT,
-    )
-    p_count.add_argument("session_id", help="目标会话 ID")
-    p_count.add_argument(
-        "--state-db",
-        default=None,
-        metavar="PATH",
-        help=(
-            "state.db 路径（默认按 "
-            "--state-db > $AGENT_MANAGER_STATE_DB > "
-            "~/.config/agent-manager/state.db 解析；缺库报错退出 1，"
-            "不创建新库）"
-        ),
-    )
-    if not parents:
-        p_count.add_argument(
-            "--json",
-            action="store_true",
-            help="以 JSON 输出 {session_id, pending, state_db}",
-        )
-    p_count.set_defaults(func=_cmd_inbox_count, handler=_cmd_inbox_count)
-
-    p_recv = subparsers.add_parser(
-        "receive",
-        parents=parents,
-        help="Take the oldest pending message and clear it (consume one)",
-        description=(
-            "取回某会话最旧一条 pending 消息并清掉它"
-            "（ORDER BY id ASC LIMIT 1）：单事务内把最旧未领取 pending "
-            "原子消耗一条（同置 claimed_at 与 delivered_at），该行退出 pending。"
-        ),
-        epilog=_RECEIVE_TEXT + "\n" + _EXIT_CODES_TEXT,
-    )
-    p_recv.add_argument("session_id", help="目标会话 ID")
-    p_recv.add_argument(
-        "--state-db",
-        default=None,
-        metavar="PATH",
-        help=(
-            "state.db 路径（默认按 "
-            "--state-db > $AGENT_MANAGER_STATE_DB > "
-            "~/.config/agent-manager/state.db 解析；缺库报错退出 1，"
-            "不创建新库）"
-        ),
-    )
-    if not parents:
-        p_recv.add_argument(
-            "--json",
-            action="store_true",
-            help="以 JSON 输出（含 consumed/empty 与消息字段）",
-        )
-    p_recv.set_defaults(func=_cmd_receive, handler=_cmd_receive)
+    for name, handler, desc in (
+        ("inbox-count", _cmd_inbox_count, "只读计数 pending/claimable/claimed_pending"),
+        ("receive", _cmd_receive, "取回并清掉一条：原子消耗 claimed_at/delivered_at，不可逆；队首已领取则 blocked"),
+    ):
+        parser = subparsers.add_parser(name, parents=parents, help=desc, description=desc,
+            epilog="退出码：0=成功/empty/blocked，1=错误，2=用法错误，3=CLAIM_LOST（回滚）")
+        parser.add_argument("session_id", help="目标会话 ID；receive 必须与已绑定调用者一致")
+        parser.add_argument("--state-db", metavar="PATH", help="状态库；receive 必须与启动器绑定路径一致")
+        if name == "receive":
+            parser.add_argument("--recover", nargs="?", const="list", metavar="RECEIPT_ID",
+                help="只读列出自己收件凭据，指定 ID 恢复正文；不会再次消费")
+        if not parents:
+            parser.add_argument("--json", action="store_true")
+        parser.set_defaults(func=handler, handler=handler)
 
 
 # ---------------------------------------------------------------------- cli
@@ -1390,8 +1177,7 @@ def build_parser():
         epilog="全局选项 --json/--sessions-file/--am-bin/--version 可放在子命令前或后; "
                "前后重复时以子命令后的显式值为准. "
                "spawn-worker 定位: --spawn-worker > $AGENT_MANAGER_CLI_SPAWN_WORKER > "
-               "$SPAWN_WORKER_SH > ~/projects/clipbridge/tools/spawn-worker.sh > "
-               "./tools/spawn-worker.sh.")
+               "$SPAWN_WORKER_SH > ~/projects/clipbridge/tools/spawn-worker.sh.")
     sub = parser.add_subparsers(dest="command")
 
     p_audit = sub.add_parser(
@@ -1419,15 +1205,15 @@ def build_parser():
         help="archive+kill release by exact ID or --prefix (dry-run by default)",
         description="Plan or execute archive+kill per exact session ID. "
                     "With neither IDs nor --prefix, every session is enumerated "
-                    "as a candidate (prefer --prefix for scoped runs). "
+                    "as a dry-run candidate; --execute requires a scope and verified ROOT/caller bindings. "
                     "Default is dry-run: prints each item's "
                     "id/name/status/running/archived and action "
                     "(archive+kill or SKIP+reason) and changes nothing "
                     "(with --sessions-file, makes zero am-bin calls). "
                     "With --execute each item is re-checked against fresh "
-                    "sessions (only finished/dead/errored/idle may be killed), "
+                    "sessions (only finished/dead/errored may be killed), "
                     "then archive -> readback archived=true -> kill -> "
-                    "readback running=false/dead. Protected: self=true, "
+                    "readback running=false AND dead. Protected: self=true, "
                     "main/main-*, hermes in name (case-insensitive), "
                     "status working/starting/waiting (exception: archived=true "
                     "with status=working plus --allow-working-archived, "

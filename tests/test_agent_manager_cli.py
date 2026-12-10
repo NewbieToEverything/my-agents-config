@@ -44,7 +44,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "tools" / "agent-manager-cli.py"
+CLI = ROOT / "agent-manager-cli.py" if (ROOT / "agent-manager-cli.py").is_file() else ROOT / "tools" / "agent-manager-cli.py"
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "sessions.json"
 
 TERMINATED = {"finished", "dead", "errored", "idle"}
@@ -115,6 +115,11 @@ def main():
         print(json.dumps({"error": "not found"}), file=sys.stderr)
         return 1
     if command == "archive":
+        sid = target_id(args,index)
+        rows = load_sessions()
+        for row in rows:
+            if row["id"] == sid: row["archived"] = True
+        Path(os.environ["FAKE_SESSIONS_FILE"]).write_text(json.dumps(rows))
         print(json.dumps({"archived": True}))
         return 0
     if command == "kill":
@@ -123,6 +128,10 @@ def main():
         if sid in failing and sid:
             print("fake kill: injected failure for " + sid, file=sys.stderr)
             return 1
+        rows = load_sessions()
+        for row in rows:
+            if row["id"] == sid: row.update(running=False, status="dead")
+        Path(os.environ["FAKE_SESSIONS_FILE"]).write_text(json.dumps(rows))
         print(json.dumps({"killed": sid}))
         return 0
     if command == "spawn":
@@ -211,7 +220,7 @@ class AgentManagerCliTests(unittest.TestCase):
         command = [
             sys.executable,
             str(CLI),
-            "--sessions-file", str(sessions),
+            *([] if "--execute" in args else ["--sessions-file", str(sessions)]),
             "--am-bin", str(self.fake_am),
             *args,
         ]
@@ -219,7 +228,7 @@ class AgentManagerCliTests(unittest.TestCase):
             command,
             text=True,
             capture_output=True,
-            env=self.env(**(extra_env or {})),
+            env=self.env(**({"AGENT_MANAGER_CLI_ROOT_ID":"a1000002", "AGENT_MANAGER_CLI_CALLER_ID":"a1000001"} | (extra_env or {}))),
             timeout=30,
         )
 
@@ -230,7 +239,7 @@ class AgentManagerCliTests(unittest.TestCase):
         return path
 
     def subset(self, *ids):
-        picked = [s for s in self.fixture_sessions if s.get("id") in ids]
+        picked = [s for s in self.fixture_sessions if s.get("id") in set(ids) | {"a1000001", "a1000002"}]
         return self.write_sessions(picked)
 
     def am_calls(self):
@@ -345,7 +354,7 @@ class AgentManagerCliTests(unittest.TestCase):
             "a1000001", "a1000003", "a1000004", "a1000005",
             "a1000006", "a1000007", "a1000014",
         )
-        result = self.run_cli("kill", "--execute")
+        result = self.run_cli("kill", ARCH_RUNNING_FINISHED, "--execute")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.kill_ids(), [ARCH_RUNNING_FINISHED])
         touched = {sid for _, sid in self.mutating_calls()}
@@ -353,34 +362,45 @@ class AgentManagerCliTests(unittest.TestCase):
         self.assertNotIn(ARCH_RUNNING_WORKING, touched)
 
     def test_kill_execute_archives_before_kill(self):
-        self.subset(IDLE_CANDIDATE)
-        result = self.run_cli("kill", "--execute")
+        self.subset("a1000010")
+        result = self.run_cli("kill", "a1000010", "--execute")
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.mutating_calls()
-        self.assertEqual(self.kill_ids(), [IDLE_CANDIDATE])
-        archive_at = [i for i, c in enumerate(calls) if c == ("archive", IDLE_CANDIDATE)]
-        kill_at = [i for i, c in enumerate(calls) if c == ("kill", IDLE_CANDIDATE)]
+        self.assertEqual(self.kill_ids(), ["a1000010"])
+        archive_at = [i for i, c in enumerate(calls) if c == ("archive", "a1000010")]
+        kill_at = [i for i, c in enumerate(calls) if c == ("kill", "a1000010")]
         self.assertTrue(archive_at, "terminated-not-archived must be archived first")
         self.assertLess(archive_at[0], kill_at[0])
 
     def test_kill_allow_working_archived(self):
         self.subset(ARCH_RUNNING_FINISHED, ARCH_RUNNING_WORKING)
-        result = self.run_cli("kill", "--execute", "--allow-working-archived")
+        result = self.run_cli("kill", ARCH_RUNNING_FINISHED, ARCH_RUNNING_WORKING, "--execute", "--allow-working-archived")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             set(self.kill_ids()), {ARCH_RUNNING_FINISHED, ARCH_RUNNING_WORKING}
         )
 
     def test_kill_continues_after_failure(self):
-        self.subset(ARCH_RUNNING_FINISHED, IDLE_CANDIDATE)
+        self.subset(ARCH_RUNNING_FINISHED, "a1000010")
         result = self.run_cli(
-            "kill", "--execute",
+            "kill", ARCH_RUNNING_FINISHED, "a1000010", "--execute",
             extra_env={"FAKE_KILL_FAIL_IDS": ARCH_RUNNING_FINISHED},
         )
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(
-            set(self.kill_ids()), {ARCH_RUNNING_FINISHED, IDLE_CANDIDATE}
+            set(self.kill_ids()), {ARCH_RUNNING_FINISHED, "a1000010"}
         )
+
+    def test_kill_scope_required(self):
+        result = self.run_cli("kill", "--execute")
+        self.assertEqual(result.returncode,1)
+        self.assertEqual(self.mutating_calls(),[])
+
+    def test_kill_idle_protected(self):
+        self.subset(IDLE_CANDIDATE)
+        result = self.run_cli("kill", IDLE_CANDIDATE, "--execute")
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(self.mutating_calls(),[])
 
     # -- poll-status -----------------------------------------------------
 

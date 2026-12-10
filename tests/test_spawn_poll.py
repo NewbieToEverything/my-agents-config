@@ -28,7 +28,7 @@ def _load_amcli():
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(
-        "agent_manager_cli", ROOT / "tools" / "agent-manager-cli.py"
+        "agent_manager_cli", (ROOT / "agent-manager-cli.py" if (ROOT / "agent-manager-cli.py").is_file() else ROOT / "tools" / "agent-manager-cli.py")
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -259,10 +259,10 @@ class ResolveSpawnWorkerTests(unittest.TestCase):
         found = amcli.resolve_spawn_worker(environ={}, home=self.home, cwd=self.cwd)
         self.assertEqual(found, home_script)
 
-    def test_cwd_default_is_last_resort(self):
+    def test_cwd_default_is_not_trusted(self):
         cwd_script = self._touch(self.cwd / "tools/spawn-worker.sh")
-        found = amcli.resolve_spawn_worker(environ={}, home=self.home, cwd=self.cwd)
-        self.assertEqual(found, cwd_script)
+        with self.assertRaises(amcli.SpawnWorkerNotFoundError):
+            amcli.resolve_spawn_worker(environ={}, home=self.home, cwd=self.cwd)
 
     def test_not_found_raises(self):
         with self.assertRaises(amcli.SpawnWorkerNotFoundError):

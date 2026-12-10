@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "tools" / "agent-manager-cli.py"
+SCRIPT = ROOT / "agent-manager-cli.py" if (ROOT / "agent-manager-cli.py").is_file() else ROOT / "tools" / "agent-manager-cli.py"
 
 
 def _load_cli_module():
@@ -32,6 +32,7 @@ def _load_cli_module():
 
 # 与真实库 sqlite_master 中 session_inbox 的 CREATE 语句一致。
 SCHEMA_SQL = """
+CREATE TABLE sessions (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE session_inbox (
 			id           INTEGER PRIMARY KEY AUTOINCREMENT,
 			session_id   TEXT    NOT NULL,
@@ -92,6 +93,7 @@ class InboxCliTest(unittest.TestCase):
         con = sqlite3.connect(str(self.db_path))
         try:
             con.executescript(SCHEMA_SQL)
+            con.executemany("INSERT INTO sessions(id) VALUES (?)", [(v,) for v in {r[0] for r in FIXTURE_ROWS}])
             con.executemany(
                 "INSERT INTO session_inbox (session_id, sender_id, "
                 "sender_name, body, fingerprint, sent_at, claimed_at, "
@@ -107,6 +109,13 @@ class InboxCliTest(unittest.TestCase):
     def run_cli(self, *args, extra_env=None):
         env = dict(os.environ)
         env.pop("AGENT_MANAGER_STATE_DB", None)
+        fake = Path(self._tmpdir.name) / "fake-am"
+        fake.write_text('#!/bin/sh\necho "agent-manager v0.50.0"\n')
+        fake.chmod(0o700)
+        env["AGENT_MANAGER_BIN"] = str(fake)
+        if args[0] == "receive" and len(args)>1 and not args[1].startswith("-"):
+            env["AGENT_MANAGER_CLI_CALLER_ID"] = args[1]
+            env["AGENT_MANAGER_STATE_DB"] = args[args.index("--state-db")+1] if "--state-db" in args else str(self.db_path)
         if extra_env:
             for key, value in extra_env.items():
                 if value is None:
@@ -317,7 +326,8 @@ class InboxCliTest(unittest.TestCase):
             "receive", "sessA", "--state-db", str(self.db_path),
             "--json",
         )
-        self.assertTrue(data["empty"])
+        self.assertTrue(data["blocked"])
+        self.assertFalse(data["empty"])
         self.assertFalse(data["consumed"])
         self.assertEqual(self.snapshot(), after_first)
         second_row = self.snapshot()[1]
@@ -415,6 +425,113 @@ class InboxCliTest(unittest.TestCase):
         )
         self.assertEqual(data2["pending"], 2)
 
+    def test_fifo_does_not_skip_claimed_head(self):
+        con = sqlite3.connect(self.db_path)
+        con.execute("UPDATE session_inbox SET claimed_at=123 WHERE session_id='sessC' AND body='C-first'")
+        con.commit(); con.close()
+        before = self.snapshot()
+        data = self.run_json("receive", "sessC", "--state-db", str(self.db_path), "--json")
+        self.assertTrue(data["blocked"])
+        self.assertEqual(self.snapshot(), before)
+        data = self.run_json("inbox-count", "sessC", "--state-db", str(self.db_path), "--json")
+        self.assertEqual((data["pending"], data["claimable"], data["claimed_pending"]), (2,0,1))
+
+    def test_wrong_identity_and_db_rejected(self):
+        before = self.snapshot()
+        for env in ({"AGENT_MANAGER_CLI_CALLER_ID":"sessB"},
+                    {"AGENT_MANAGER_CLI_CALLER_ID":None},
+                    {"AGENT_MANAGER_STATE_DB":str(self.db_path)+".other"}):
+            proc = self.run_cli("receive", "sessA", "--state-db", str(self.db_path), extra_env=env)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_unknown_version_rejected(self):
+        fake = Path(self._tmpdir.name) / "new-am"
+        fake.write_text('#!/bin/sh\necho "agent-manager v0.51.0"\n'); fake.chmod(0o700)
+        before = self.snapshot()
+        proc = self.run_cli("receive", "sessA", "--state-db", str(self.db_path), extra_env={"AGENT_MANAGER_BIN":str(fake)})
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_new_schema_count_and_write_refusal(self):
+        con = sqlite3.connect(self.db_path)
+        con.execute("ALTER TABLE session_inbox ADD COLUMN submitted_at INTEGER NOT NULL DEFAULT 0")
+        con.execute("ALTER TABLE session_inbox ADD COLUMN unsubmitted_at INTEGER NOT NULL DEFAULT 0")
+        con.execute("UPDATE session_inbox SET submitted_at=123 WHERE body='A-delivered'")
+        con.commit(); con.close()
+        before = self.snapshot()
+        data = self.run_json("inbox-count", "sessA", "--state-db", str(self.db_path), "--json")
+        self.assertEqual(data["pending"], 3)
+        self.assertFalse(data["write_schema_supported"])
+        proc = self.run_cli("receive", "sessA", "--state-db", str(self.db_path))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_receipt_recovery_and_isolation(self):
+        args = ("--state-db", str(self.db_path), "--json")
+        first = self.run_json("receive", "sessA", *args)
+        before = self.snapshot()
+        records = self.run_json("receive", "sessA", *args, "--recover")
+        self.assertEqual(records[0]["receipt_id"], first["receipt_id"])
+        self.assertNotIn("body", records[0])
+        recovered = self.run_json("receive", "sessA", *args, "--recover", first["receipt_id"])
+        self.assertEqual(recovered[0]["body"], first["body"])
+        self.assertEqual(self.run_json("receive", "sessB", *args, "--recover", first["receipt_id"]), [])
+        self.assertEqual(self.snapshot(), before)
+        receipt_dir = self.db_path.parent / (self.db_path.name + ".amcli-receipts")
+        self.assertEqual(receipt_dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(next(receipt_dir.glob("*.json")).stat().st_mode & 0o777, 0o600)
+
+    def test_receipt_failure_before_commit_rolls_back(self):
+        module = _load_cli_module()
+        before = self.snapshot()
+        def fail(*args): raise OSError("injected disk failure")
+        module._save_receipt = fail
+        with self.assertRaises(OSError): module.claim_oldest(self.db_path,"sessA")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_receipt_failure_after_commit_recovers_prepared(self):
+        module = _load_cli_module()
+        save = module._save_receipt
+        def fail(path, record):
+            if record["committed"]: raise OSError("injected after commit")
+            save(path, record)
+        module._save_receipt = fail
+        with self.assertRaises(OSError): module.claim_oldest(self.db_path,"sessA")
+        records = module.recover_receipts(self.db_path,"sessA","list")
+        self.assertEqual(records[0]["status"], "confirmed")
+        got = module.recover_receipts(self.db_path,"sessA",records[0]["receipt_id"])
+        self.assertEqual(got[0]["body"],"A-first-oldest")
+
+    def test_wal_concurrent_claims(self):
+        import concurrent.futures
+        con = sqlite3.connect(self.db_path)
+        con.execute("PRAGMA journal_mode=WAL"); con.close()
+        module = _load_cli_module()
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(lambda _: module.claim_oldest(self.db_path,"sessC"), range(8)))
+        self.assertEqual(sorted(x[1]["body"] for x in results if x[0]=="claimed"), ["C-first","C-second"])
+        con = sqlite3.connect(self.db_path)
+        self.assertEqual(con.execute("PRAGMA integrity_check").fetchone()[0], "ok"); con.close()
+
+    def test_stdout_failure_after_commit_has_recovery(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        module = _load_cli_module()
+        class BrokenOutput(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError("injected stdout failure")
+        with patch.dict(os.environ, {"AGENT_MANAGER_STATE_DB": str(self.db_path),
+                                     "AGENT_MANAGER_CLI_CALLER_ID": "sessA"}), \
+             patch.object(module, "run_am", return_value=(0,None,"agent-manager v0.50.0", "")), \
+             contextlib.redirect_stdout(BrokenOutput()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(module.main(["receive", "sessA", "--json"]), 1)
+        self.assertEqual(module.count_pending(self.db_path,"sessA"),1)
+        records = module.recover_receipts(self.db_path,"sessA","list")
+        self.assertEqual(records[0]["status"],"confirmed")
+        self.assertEqual(module.recover_receipts(self.db_path,"sessA",records[0]["receipt_id"])[0]["body"], "A-first-oldest")
+
     # -- help ------------------------------------------------------------
     def test_help_documents_semantics_and_exit_codes(self):
         proc = self.run_cli("receive", "--help")
@@ -422,11 +539,10 @@ class InboxCliTest(unittest.TestCase):
         for needle in (
             "取回", "清掉", "CLAIM_LOST",
             "退出码", "0=", "1=", "2=", "3=",
-            "原子", "不可逆", "claimed_at", "delivered_at",
-            "实测结论", "3385", "24h", "300", "600s", "10 分钟",
+            "原子", "不可逆", "claimed_at", "delivered_at", "--recover",
         ):
             self.assertIn(needle, proc.stdout)
-        self.assertNotIn("--claim", proc.stdout)
+        self.assertNotIn("--claim ", proc.stdout)
         self.assertNotIn("peek", proc.stdout)
 
         proc = self.run_cli("inbox-count", "--help")
