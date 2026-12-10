@@ -20,7 +20,7 @@ my-agents-config 集中管理 OpenCode、Codex 和 pi 共用的全局指令、sk
 | `AGENTS.md` | 全局指令文件，通过软链接分别供 OpenCode（`~/.config/opencode/AGENTS.md`）、Codex（`~/.codex/AGENTS.md`）与 pi（`~/.pi/agent/AGENTS.md`）加载 |
 | `opencode.json` | OpenCode 的本地全局配置，保存在 `~/.config/opencode/opencode.json`。可能含 API key，不纳入版本控制 |
 | `rules/` | 专项规则文件。OpenCode 通过 `opencode.json` 的 `instructions` 字段引入；Codex 和 pi 通过 `AGENTS.md`「按任务读取专项规则」一节按需读取 |
-| `tools/agent-manager-cli.py` | Agent Manager 会话运维单文件 CLI（`audit`/`kill`/`spawn` 系/`poll-status`/`inbox-count`/`receive`）。用法见下方「agent-manager-cli」一节 |
+| `~/projects/settings-services/agent-manager-cli/agent-manager-cli.py` | Agent Manager 会话运维单文件 CLI（`audit`/`kill`/`spawn` 系/`poll-status`/`inbox-count`/`receive`），权威源在 settings-services 仓，本仓不再留副本。用法见下方「agent-manager-cli」一节 |
 
 软链接总览：
 | 目标路径 | 源路径 |
@@ -126,11 +126,10 @@ agent-manager-cli 是 Agent Manager 会话的运维命令行工具。你用它�
 
 ### 快速开始
 
-把源文件 `tools/agent-manager-cli.py` 复制到 `~/.local/bin/agent-manager-cli` 并加可执行位：
+在 `~/.local/bin/agent-manager-cli` 建软链指向权威源（settings-services 仓）：
 
 ```bash
-cp ~/projects/my-agents-config/tools/agent-manager-cli.py ~/.local/bin/agent-manager-cli
-chmod +x ~/.local/bin/agent-manager-cli
+ln -sf ~/projects/settings-services/agent-manager-cli/agent-manager-cli.py ~/.local/bin/agent-manager-cli
 agent-manager-cli --version
 agent-manager-cli audit   # 先跑一次只读审计，看积压和异常分类
 ```
