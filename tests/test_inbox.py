@@ -423,7 +423,7 @@ class InboxCliTest(unittest.TestCase):
             "取回", "清掉", "CLAIM_LOST",
             "退出码", "0=", "1=", "2=", "3=",
             "原子", "不可逆", "claimed_at", "delivered_at",
-            "实测结论", "3385", "24h", "UNKNOWN",
+            "实测结论", "3385", "24h", "300", "600s", "10 分钟",
         ):
             self.assertIn(needle, proc.stdout)
         self.assertNotIn("--claim", proc.stdout)

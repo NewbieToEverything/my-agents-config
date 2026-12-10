@@ -36,15 +36,12 @@ on this machine's manager (0.50.0) with a one-shot live row: after
 consumption the target session went idle/finished without the marker
 ever entering its pane (two screen reads, zero hits), the row was left
 field-for-field unchanged, pending dropped to 0 and message-status
-derived "delivered" from delivered_at.  Prune measured 2026-12-10 in
-an isolated container (copy of the acceptance DB, real 0.50.0 binary,
-isolated HOME/TMUX_TMPDIR): rows older than about 24h by delivered_at
-were deleted within seconds of manager startup, probe bracket for
-the retention threshold [24h-4s, 24h+7s); the running-period Prune
-interval is UNKNOWN (no deletion seen during 4 min idle in the
-container nor 20s after a sessions query; read-only observation of
-the real DB saw >24h rows vanish within minutes, exact period
-untested).  Other manager versions untested.  It never sets
+derived "delivered" from delivered_at.  Prune 保留门槛 24h（源码 owner.go）；
+清扫每 300 个 poller tick 执行一次（poller.go inboxPruneEvery=300），默认
+PollInterval=2s 时名义周期 600s（约10分钟），启动首遍 tick=0 即执行；poke
+触发的额外 pass 也计 tick，墙钟周期可短于 10 分钟；基于本机 upstream 源码 +
+容器/真实库实测相互印证（24h+5s 档被删、24h-5s 存活；真实库探针 120-150s
+窗口被删）。  Other manager versions untested.  It never sets
 dropped_at/read_at, never deletes rows, never touches
 body/fingerprint, never delivers by typing, never touches delivered rows.
 
@@ -1013,13 +1010,12 @@ empty=true；CAS 未命中输出 CLAIM_LOST 退出码 3（回滚，不重试、
 消耗后目标会话结束长任务并终结，标记从未进 pane（两次读屏出现次数
 均为 0），该行逐字段未被管理器改动，pending 归零，message-status
 由 delivered_at 派生为 delivered。
-Prune 容器实测（2026-12-10，acceptance 副本库 + 隔离 HOME/TMUX_TMPDIR
-启动真实 0.50.0 二进制）：管理器启动数秒内删除 delivered_at 年龄
-超过保留门槛的行；四档探针（23h 存活、24h30m/26h/3d 被删）加细探针
-把门槛夹在 [24h-4s, 24h+7s)，与 24h 一致。运行中的 Prune 周期
-UNKNOWN：容器内空闲 4 分钟、sessions 查询后 20s 均未见删行（只在
-重启后数秒内见删行）；真实库只读观察见 >24h 行在数分钟内消失，
-精确周期未测。其他管理器版本未测。
+Prune 保留门槛 24h（源码 owner.go）；清扫每 300 个 poller tick 执行一次
+（poller.go inboxPruneEvery=300），默认 PollInterval=2s 时名义周期 600s
+（约10分钟），启动首遍 tick=0 即执行；poke 触发的额外 pass 也计 tick，
+墙钟周期可短于 10 分钟；基于本机 upstream 源码 + 容器/真实库实测相互
+印证（24h+5s 档被删、24h-5s 存活；真实库探针 120-150s 窗口被删）。
+其他管理器版本未测。
 本命令禁止写
 dropped_at/read_at、禁止修改 body/fingerprint、禁止 DELETE 任何行、
 禁止代投递打字、禁止动 delivered_at!=0 的已投递行。"""
@@ -1198,8 +1194,14 @@ def _print_row_human(row, consumed, mode):
         "note=consumed via atomic CAS (claimed_at and delivered_at "
         "set to the same time_ns); irreversible; measured 2026-12-10 "
         "on this machine (0.50.0): manager did not re-deliver the "
-        "consumed row; Prune retention about 24h measured in an "
-        "isolated container, running period UNKNOWN"
+        "consumed row; Prune retention 24h (owner.go); sweep every "
+        "300 poller ticks (inboxPruneEvery=300), nominal 600s (~10 min) "
+        "at default PollInterval=2s, first pass tick=0 at startup; "
+        "poke-triggered extra passes also count as ticks, so the "
+        "wall-clock period can be shorter than 10 min; corroborated by "
+        "local upstream source plus container/real-DB probes "
+        "(24h+5s deleted, 24h-5s survived; real-DB probe deleted in "
+        "120-150s window)"
     )
     print(f"body={row['body']}")
 
