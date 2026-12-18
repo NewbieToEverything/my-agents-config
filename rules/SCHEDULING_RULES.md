@@ -22,7 +22,7 @@ ROOT 负责拆分/派单/决策/验收/集成/收尾，不直接实施子任务�
 
 ## 3. 共同 Context 与任务合同
 
-唯一计划状态源为 `~/.local/state/agent-scheduler/plans/PROJECT/PLAN.json`。项目 `STATUS.md`、`rules/CURRENT_PHASE.md` 是自动渲染只读视图，禁止手改或维护平行账本。ROOT 先明确目标、范围、非目标、约束，再记录已确认决定、事实、阻塞与证据。Worker 在开始时获得不超过 2 KiB 的共同 Context 及完整任务正文，正文与 Context 总计默认不超过 8000 字节。不得将凭据、私有消息原文、隐藏配置或敏感数据放入合同、证据或 Git。
+唯一状态源 `~/.local/state/agent-scheduler/plans/PROJECT/PLAN.json`；`STATUS.md`、`rules/CURRENT_PHASE.md` 为只读视图，禁手改或平行账本。ROOT 先明确目标/范围/非目标/约束，再记决定、事实、阻塞与证据。共同 Context 超 2 KiB 自动按优先级裁剪并指向 `STATUS.md`；正文+Context ≤8000 字节直接内联投递，超 8000（≤64 KiB）自动冻结落盘投递文件指针，Worker 先只读读取冻结文件再执行；超 64 KiB 拒收。不得将凭据、私有消息原文、隐藏配置或敏感数据放入合同、证据或 Git。
 
 Worker 仅修改申明的路径，保留用户已有修改，按合同执行并提供可复查证据。报告含实际变更、测试命令、退出码、产物路径与阻塞，不把未测当 PASS。ROOT 收到 TASK_FINISHED 后核对代码、真实测试和证据，验收之前任务依赖不释放。任务结束退出生成，等待 ROOT 验收。
 
@@ -49,4 +49,4 @@ Worker 仅修改申明的路径，保留用户已有修改，按合同执行并�
 
 ## 6. 安全与收尾
 
-保护当前会话、所有 ROOT、main/main-*、Hermes、无关在途会话。仅控制本计划明确登记的 worker，使用精确会话 ID；禁止模糊杀进程。禁止直接修改 AM SQLite 或 schema。禁止读取/暴露凭据及隐藏配置。终止必须先撤销任务资格、再用安全原生中断；收尾 Archive 回读 archived=true 后 Kill，再回读 running=false。Git worktree 仅在验证已合入且可安全移除时无 force 回收，保留未合入/dirty 目录并报告。提交与推送遵循全局 `GIT_RULES.md`；用户批准的计划范围内提交经验证改动，不混入私有信息或无关变更。
+保护当前会话、所有 ROOT、main/main-*、Hermes、无关在途会话。仅控制本计划明确登记的 worker，使用精确会话 ID；禁止模糊杀进程。禁止直接修改 AM SQLite 或 schema。禁止读取/暴露凭据及隐藏配置。终止必须先撤销任务资格、再用安全原生中断；收尾 Archive 回读 archived=true 后 Kill，再回读 running=false。Git worktree 仅在验证已合入且可安全移除时无 force 回收，保留未合入/dirty 目录并报告。提交与推送遵循 `GIT_RULES.md`；敏感信息与无关变更不入提交。
