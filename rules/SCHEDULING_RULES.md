@@ -2,20 +2,20 @@
 
 ## 1. 适用范围与角色
 
-仅适用于 Agent Manager（AM）管理的会话与工作流。独立 tmux、独立 CLI 会话不启用调度，不冒充 AM 身份、不接触其队列。以真实 AM 会话绑定和快照确认归属；单个继承的环境变量不构成身份凭据。当前用户明确授权的调度系统维护可在独立会话实施。
+适用于 Agent Manager（AM）管理的会话与工作流；独立 tmux/CLI 不启用，不冒充 AM 身份或接触队列。以真实 AM 绑定/快照确认归属；单个继承环境变量不构成身份凭据。用户明确授权的调度维护可在独立会话实施。
 
-AM 内 ROOT 负责拆分、派单、用户决策、验收、集成与收尾，不直接实施子任务。Worker 只执行本代合同内的有界任务，不另派子任务。相关专属业务、安全与部署规则仍有效。任何任务都不自动扩大用户授权。
+ROOT 负责拆分/派单/决策/验收/集成/收尾，不直接实施子任务。Worker 只执行本代有界任务，不另派子任务。专属业务/安全/部署规则仍有效；任务不自动扩大授权。
 
 ## 2. 统一入口
 
-使用 `sched`，所有命令可加 `--json`。项目注册在用户配置中。计划 ID 跨项目重复时必须指定 `--project`。
+使用 `sched`，命令可加 `--json`；项目在用户配置注册，计划 ID 跨项目重复须指定 `--project`。
 
 - `sched plan init --project PROJECT --plan PLAN --root-session ROOT_ID --goal '目标'`：可重复传 `--scope`、`--non-goals`、`--constraints`、`--decisions`、`--facts`、`--blockers`。
 - `sched plan show --plan PLAN`；`sched plan update-context --plan PLAN --decisions '已确认决定' --facts '证据支持的事实'`：传入字段整体替换，未传字段保留。仅 ROOT 更新共同 Context。
-- `sched task submit --plan PLAN --task TASK --tier 1 --mode writable --base SHA --write-scope src/ --body-file TASK.md`：只读任务改用 `--mode read-only`；可重复传 `--deps`、`--resource`、`--write-scope`；模型可用 `--profile MODEL_ID`、`--profile opencode-deepseek` 或 `--tool codex`；计划可设 `--default-model`、重复 `--allowed-model` 和 `--disable-deepseek-backoff`。依赖必须此前已登记。状态 QUEUED 即受理，后台自动拉起、核验、冻结投递。
-- `sched task list --plan PLAN`；`sched task cancel --plan PLAN --task TASK`：先撤销资格，再安全中断。需求变化取消旧代并重新派发。
+- `sched task submit --plan PLAN --task TASK --tier 1 --mode writable --base SHA --write-scope src/ --body-file TASK.md`：只读改用 `--mode read-only`；可重复 `--deps`/`--resource`/`--write-scope`；模型用 `--profile MODEL_ID`、`--profile opencode-deepseek` 或 `--tool codex`；计划可设 `--default-model`、重复 `--allowed-model` 和 `--disable-deepseek-backoff`。依赖须先登记。QUEUED 即受理，后台自动拉起、核验、冻结投递。
+- `sched task list --plan PLAN`；`sched task cancel --plan PLAN --task TASK`：先撤销资格，再安全中断；需求变化取消旧代并新代派发。
 - `sched task accept --plan PLAN --task TASK --summary '实测结论' --evidence PATH`；`sched task reopen --plan PLAN --task TASK [--body-file TASK.md]`：验收通过或以新 generation 重新入队。
-- `sched task handover --plan PLAN --task TASK --model MODEL_ID [--note TEXT]` 或 `--profile opencode-deepseek`：核对全局额度，撤销旧代资格，停止并回读后复用原 worktree，保留任务 ID，递增代次。
+- `sched task handover --plan PLAN --task TASK --model MODEL_ID [--note TEXT]` 或 `--profile opencode-deepseek`：核对全局额度，撤销旧代资格，停止回读后复用原 worktree，保留任务 ID，递增代次。
 - `sched quota status|refresh|mark-exhausted|clear`：全局额度入口。`refresh --only codex,copilot` 局部刷新；`mark-exhausted --model ID --reason TEXT [--reset-at ISO]`；`clear --model ID` 显式解除。
 - `sched plan close --plan PLAN`：最新任务须 DONE/CANCELLED，SUPERSEDED 前代可一起回收；所有会话 Archive、回读、Kill、回读后再判断唯一 worktree 是否已合入。
 - `sched status --json` 只读健康状态；`sched tick` 由用户级 timer 每 15 秒调用，禁止 Agent 自建轮询、并行 observer 或重复投递。
@@ -28,6 +28,11 @@ Worker 仅修改申明的路径，保留用户已有修改，按合同执行并�
 
 ## 4. 任务与交互红线
 
+### 禁止等待、必须让出（Yield）
+
+- 严禁任何形式 `sleep`（bash/python 延时）、`wait_for_session`、`wait_session`、循环 `sched task list`/`sched status`/`read_session` 等 worker 等待。
+- 所有可并行任务 `sched task submit` 后，若无待验收/待审批/其他可拆可派事项，必须立即简短说明现状并结束本轮回复，回到 `idle` 等 `sched` 15 秒定时器推送唤醒（保持 `working` 会阻塞 AM 推送）。
+
 - Tier-1：常规开发、只读、独立本地单测。Git 仓库使用独立 linked worktree；可写任务明确 base 与写入范围。并行写入不冲突；读写越界需重新授权。
 - Tier-2：生产部署、真机 ADB、Windows 桌面、凭据或服务变更。必须声明准确共享资源 ID，由执行层取得现有资源工具独占锁并在锁内复验授权。Worker 对实际资源操作使用 `sched task run-resource --plan PLAN --task TASK --generation GEN --resource RESOURCE -- <命令及参数>`，由资源工具在独占锁内复验当前代次、Worker 身份、状态和资源。资源锁不成立即暂停；不得使用替代锁域、跳过验证或仅凭 probe 声称持锁。本地专项部署授权和产品规则仍须遵守。
 - 需要用户本人完成 Trust、审批或提问时，预置可见终端、准确环境和必要命令，让用户亲自操作；禁止自动确认或模拟审批。Root 负责向用户说明阻塞并核验结果。
@@ -36,11 +41,11 @@ Worker 仅修改申明的路径，保留用户已有修改，按合同执行并�
 
 ## 5. 模型与全局额度
 
-所有项目共用 `~/.local/state/agent-scheduler/model-quota.json` 和 `quota-overrides.json`。探针只读、脱敏、单写者原子落盘；Root 用 `sched quota status` 查全局可用性，`refresh` 重查。运行时耗尽立即全局阻断。`reset_at` 仅作提示，须耗尽标记后的新鲜探针确认恢复，或用户授权 Root 显式 `clear` 才解除。额度未知、Copilot 缓存显示可用均不得视为可派。
+所有项目共用 `~/.local/state/agent-scheduler/model-quota.json` 和 `quota-overrides.json`。探针只读脱敏、单写者原子落盘；Root 用 `sched quota status` 查可用性，`refresh` 重查。运行时耗尽立即全局阻断；`reset_at` 仅提示，须标记后新鲜探针确认恢复，或用户授权 Root 显式 `clear`。额度未知、Copilot 缓存可用不得视为可派。
 
 - OpenCode DeepSeek 固定退让链 `ds-auto-zen`（免费，TUI limit 弹窗）→ `ds-auto-go`（Go）→ `ds-auto-official`（官方 API，无额度限制；余额异常仍阻断）。跨项目跳过已耗尽档。从请求起点顺延，遵守计划 `allowed_models` 及禁退让设置。`muse-ember-free`、`subq-savant-free` 仅显式指定，Go 周/月耗尽不影响这两个免费档的 rolling 窗口。
-- 订阅锁模：Copilot `claude-haiku-5.5` low（premium_interactions，精确补丁、单测、文档/盘点）；Codex `gpt-6-luna` low（攻坚、安全协议、复杂夹具，状态栏 `GPT-6-Luna low`）；AGY `gemini-4-hydrogen` low（Gemini Models，中等实施、构建和静态检查）。Root 在额度可用时按任务能力选择，耗尽就停派并决策；禁止自动退让、替换未批准的订阅模型或跨订阅自动顶替。
-- 新任务额度受阻进入 `WAIT_QUOTA`，节流复查；已执行任务命中 TUI 限额或全局额度耗尽后停下，进入 `QUOTA_STOPPED`，聚合通知 Root，禁止当作正常完工。正常运行的会话不因快照耗尽被提前强杀。仅 DeepSeek 退让链自动接手（最多两次）；其他任务由 Root 用 `sched task handover` 指定可用模型，耗尽模型硬拒绝。先撤销旧代资格并核验停止，再启动接手代；保留 worktree 和未提交进度。
+- 订阅锁模：Copilot `claude-haiku-5.5` low（premium_interactions，精确补丁、单测、文档/盘点）；Codex `gpt-6-luna` low（攻坚、安全协议、复杂夹具，状态栏 `GPT-6-Luna low`）；AGY `gemini-4-hydrogen` low（Gemini Models，中等实施、构建和静态检查）。Root 仅在额度可用时按能力选择，耗尽停派决策；禁止自动退让、替换未批准订阅模型或跨订阅顶替。
+- 新任务额度受阻进入 `WAIT_QUOTA`，节流复查；已执行任务命中 TUI 限额或全局额度耗尽后停下，进入 `QUOTA_STOPPED`，聚合通知 Root，不得当正常完工；正常运行会话不因快照耗尽被强杀。仅 DeepSeek 退让链自动接手（最多两次）；其他任务由 Root 用 `sched task handover` 指定可用模型，耗尽模型硬拒绝。先撤销旧代资格并核验停止，再启动接手代；保留 worktree 和未提交进度。
 
 ## 6. 安全与收尾
 
