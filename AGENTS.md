@@ -16,7 +16,7 @@
 	- 用户隐私信息：包括但不限于用户名、密码、令牌、API 密钥、邮箱、SSH 私钥、会话 cookie、数据库连接串、JWT Secret、加密盐值、云服务 Access Key ID
 - 已安装程序可使用现有凭据完成已授权操作，但**禁止**把凭据内容返回给模型、输出或写入交付文件
 - 自定义全局 skill 的源文件必须放在 `~/projects/my-agents-config/skills`；共享入口使用 `~/.agents/skills` 软链接，平台专用技能只接入对应平台
-- 本机 Agent Manager 会话的 Archive/Kill 只用原生精确入口：Archive 不删历史/worktree、只移出活动列表而不结束进程；计划收尾时 Archive 后必须紧邻 Kill 同一精确 ID 并核验进程释放（只 Archive 不 Kill 不算收尾），非收尾的提前 Kill 仍须独立明确授权。保护主会话/当前会话/`working`/Hermes/远程；不得用 `pkill`、`ps | awk | kill`、`tmux kill-server`，不按名称或进程名模糊匹配，不直接修改 Manager 状态库（例外仅限已批准的 `agent-manager-cli receive` 消费本会话自身队列的限定 inbox 事务与只读 `--recover`，不扩展为通用数据库写授权；主动收件纪律由各项目规则完整定义）。
+- 本机 Agent Manager 会话的 Archive/Kill 精确入口、收尾顺序、进程释放、保护范围、`agent-manager-cli receive` 限定 inbox 事务/只读 `--recover` 例外及主动收件纪律统一遵循全局调度规则 `~/projects/my-agents-config/rules/SCHEDULING_RULES.md`（§2.13 等；仅适用于 Agent Manager 管理的会话/工作流，独立 tmux 等无 Agent Manager 进程的会话不适用，不启用调度机制，不得尝试 AM 身份/队列/observer 操作）。该规则为上述事项的单一权威；项目规则仅可补本地参数或加严，不得放宽。
 - 使用已配置 RTK 的执行工具时，输出会被压缩；关键结果不完整时，用原始输出或退出码核实
 - **Windows 设备优先使用高版本 PowerShell**：执行命令或脚本时优先使用已安装的最高稳定版 `pwsh`（7.x 优先于 Windows PowerShell 5.1），先核实实际版本；需要 STA/UI 时使用 `pwsh -STA`。仅在脚本明确要求 5.1 或高版本不可用时回退。脚本入口应检测可用版本，不硬编码 `powershell.exe`；不得为满足偏好擅自安装或升级 PowerShell，安装/升级须先征得用户同意。
 - 调研中，关键文献无法获取全文时，告知用户并提供 DOI 或可核实的标识/链接；不得仅凭摘要判断，也不得隐瞒该缺口。暂停依赖该全文的判断，其他独立调研可继续
@@ -36,3 +36,4 @@
 - 执行 Git 提交或网络操作前：读取 `~/projects/my-agents-config/rules/GIT_RULES.md`。
 - 创建、重写或修改 README 前：读取 `~/projects/my-agents-config/rules/README_RULES.md`。
 - 网页获取、交互或 GitHub 网页/API 操作前：读取 `~/projects/my-agents-config/rules/BROWSER_RULES.md`。
+- 在 Agent Manager 管理的会话/工作流中（仅此范围适用）：开始、恢复、派单、收件、回传或收尾前，按全局调度规则 §2.0 读取 `~/projects/my-agents-config/rules/SCHEDULING_RULES.md` 的相应章节；独立 tmux 等无 Agent Manager 进程的独立会话不适用、不启用调度机制，不得尝试 AM 身份/队列/observer 操作，只遵守普通全局与项目规则。
