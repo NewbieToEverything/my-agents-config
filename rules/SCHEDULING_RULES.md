@@ -35,7 +35,8 @@ Worker 仅修改申明路径，保留用户已有修改，按合同执行并提�
 
 - Tier-1：常规开发、只读、独立本地单测。Git 仓库使用独立 linked worktree；可写任务明确 base 与写入范围。并行写入不冲突；读写越界需重新授权。
 - Tier-2：生产部署、真机 ADB、Windows 桌面、凭据或服务变更。须声明共享资源 ID，经现有资源工具独占锁并锁内复验授权；实际操作使用 `sched task run-resource --plan PLAN --task TASK --generation GEN --resource RESOURCE -- <命令及参数>`，锁内复验代次、Worker 身份、状态和资源。锁不成立即暂停；禁替代锁域、跳过验证或仅凭 probe 声称持锁。专项部署授权与产品规则仍须遵守。
-- 需要用户本人完成 Trust、审批或提问时，预置可见终端、准确环境和必要命令，让用户亲自操作；禁自动确认或模拟审批。Root 负责说明阻塞并核验结果。
+- **Agent 提问/对话框（question）处理**：目标会话停在 `question` 对话框时，`send_session`/消息队列只会 `held` 堆积且不会送达，不得作为回答渠道或等待其自动消失。用 `read_session` 或 `tmux capture-pane` 读当前问题与选项；若该问题可由既有用户授权、计划 Context、已确认决定或当前任务事实直接回答（非 Trust、权限审批或新授权），由 ROOT/主控通过目标会话的精确 tmux pane（`tmux list-panes -a -F '#{pane_id} #{session_name}'` 核对 `am_<session_id>`）以 `tmux send-keys` 选择/输入答案并提交，随后 `capture-pane`/`read_session` 回读确认对话框关闭且会话恢复 `working`；不要冒充无会话 caller 调用 `agent-manager type`。操作前核对 plan/会话归属，只投当前协作范围内的精确 pane；不投凭据或敏感值，不批量和模糊投键。已 held 的消息在对话框关闭后再按 `message_status` 核实投递，避免重复发送。
+- 需要用户本人完成 Trust、权限审批、新授权、凭据/敏感信息或无法由既有决定回答的提问时，预置可见终端、准确环境和必要命令让用户亲自操作，并说明阻塞；禁自动选择/确认或模拟用户审批。用户明确答复后可由主控记录并精确转达。Root 负责核验结果。
 - 模型目录与额度见第 5 节。启动门核对真实 pane/footer，Trust 可见暂停。
 - `sched tick` 监测 `working` worker：画面实质无变化默认 300s 报 `WORKER_STALLED`（哈希/秒），总运行超默认 1800s 报 `TASK_RUNTIME_EXCEEDED`，只告警不强杀；ROOT 先 `read_session` 核实，再决定继续等或 `sched task cancel`。
 - 长任务提交/交接用 `--stall-timeout`、`--max-runtime` 调（`0` 关闭）。
