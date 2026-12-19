@@ -53,4 +53,4 @@ Worker 仅改申明路径/保留用户修改，按合同执行附可复查证据
 
 ## 6. 安全与收尾
 
-保护当前会话/所有 ROOT/main/main-*/Hermes/无关在途会话。仅控制本计划登记 worker，用精确会话 ID，禁模糊杀进程。禁直接改 AM SQLite/schema，禁读/暴露凭据及隐藏配置。终止先撤资格再用安全原生中断；收尾 Archive 回读 archived=true 后 Kill/回读 running=false。Git worktree 仅在已合入且可安全移除时无 force 回收，保留未合入/dirty 并报告。提交/推送按`GIT_RULES.md`，敏感与无关变更不入提交。
+保护当前会话/ROOT/main/main-*/Hermes/无关在途会话。仅控计划worker精确ID禁模糊杀进程。禁改AM SQLite/schema；凭据/隐藏配置禁读/暴露。终止撤资格后原生中断；收尾Archive回读archived=true后Kill回读running=false。终端收尾：close杀pane删行释内存不archive，回读无残留，归档父会话前清嵌套终端。worktree仅已合入可移除时无force回收，未合入/dirty留报。提交推送按`GIT_RULES.md`，敏感/无关不入。
