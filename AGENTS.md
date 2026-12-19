@@ -38,3 +38,4 @@
 - 创建、重写或修改 README 前：读取 `~/projects/my-agents-config/rules/README_RULES.md`。
 - 网页获取、交互或 GitHub 网页/API 操作前：读取 `~/projects/my-agents-config/rules/BROWSER_RULES.md`。
 - 在 Agent Manager 管理的会话/工作流中（仅此范围适用），开始、恢复、派单、验收或收尾前读取 `~/projects/my-agents-config/rules/SCHEDULING_RULES.md`。独立会话仅遵守普通全局与项目规则。
+- 开发或修改 Agent 消息/收件/提醒/推送机制前：读取 `~/projects/my-agents-config/rules/AGENT_MESSAGING_TESTING.md` 并按其强制 E2E 流程执行。
