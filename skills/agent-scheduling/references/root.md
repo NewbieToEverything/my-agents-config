@@ -19,7 +19,7 @@
 - 准备阶段约 2 分钟内未取得可执行事实即停机 `request-input`；禁无目标递归 grep `docs/evidence`/`/tmp` 或自发子网扫描；大输出先用 `head`/`rg -l` 截断；不脱敏非秘密文件名（如 `~/.ssh` 配置文件名）。
 - 禁止翻阅 `agent-scheduler` 源码或历史 `closeout/` 目录排查工具能力；缺少执行器或参数事实时立即 `sched plan request-input`。
 - ROOT 在 working 循环中偏航且排队消息未消费时，主控须立即 mid-turn steer；若不可用，先中断当前回合再投递指令。
-- **禁止轮询/等待**：禁 `sleep`/延时/`wait_for_session`/`wait_session`/循环 `sched task list`/`sched status`/`read_session` 等待。
+- **禁止轮询/等待**：禁 `sleep`/延时/`wait_for_session`/`wait_session`/`agent-manager wait`/循环 `sched task list`/`sched status`/`read_session` 等待。
 - 派单后无验收/审批/可派事项即回 `idle` 等 `sched` 5s tick（working 阻塞推送）。
 
 ## 3. 派单、验收与取消
