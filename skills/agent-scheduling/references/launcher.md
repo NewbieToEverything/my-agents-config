@@ -10,6 +10,8 @@
 sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher <MAIN_SID> --goal <G> --json
 ```
 
+- `plan init` 代码硬门禁要求非空 `--facts`，并拦截 JSON 数组字符串；六个可重复 Context 参数为 `--scope`、`--non-goals`、`--constraints`、`--decisions`、`--facts`、`--blockers`。主控预建账须在 `--facts` 写入可执行事实：目标对象与非秘密入口、基线/候选产物、限定 3–5 份必读文件/章节、禁搜目录/网段；若指定 Pi 等非 v2 自动派单执行者，还须预置已验证启动命令、模型/effort 与锁/授权对接方式。禁 `--allow-empty-facts`，禁只给宽泛目录清单让 ROOT 自搜。
+
 - `--root-session` 与 `--launcher` 必须使用精确会话 ID，禁猜测；主控发起/委托时必填自身精确 ID，或立即执行 `sched plan set-launcher --project <P> --plan <PLAN> --launcher <MAIN_SID>`。
 - 绑定自身为启动者，使启动期 `waiting`/死亡立即纳入 `ACTIVE` 计划 ROOT 巡检与单跳告警。没有调度计划的 ROOT 不受调度器巡检。
 - **禁止只建 AM 会话不建计划**：未成功执行 `sched plan init` 的会话对调度器不可见，AM 的 `spawned_by` 不会自动唤醒上级；建账失败即停止将其作为 ROOT 推进。
