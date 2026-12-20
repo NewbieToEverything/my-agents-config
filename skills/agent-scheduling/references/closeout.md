@@ -8,6 +8,7 @@ ROOT 终报、归档 ROOT 或回收 worktree 时读取本文件。
 - `ROOT` 终报前必须通过 `plan close` 清理全代 Worker：按 `Archive → 验 archived=true → Kill → 验 running=false` 执行，或形成阻塞/交接清单。
 - 清子会话后再归档父会话；先清嵌套终端（`close` 杀 pane、删行但不会 archive，必须验证无残留）。
 - 归档或 Kill ROOT 前必须运行 `sched session check-root`；`ACTIVE` 状态禁直接归档/Kill，先催收或走显式异常接管流程（inventory、清子及 worktree、终父）。
+- ROOT 向启动者汇报进度或发送 `CLOSED` 回执必须使用 MCP `send_session` 工具，严禁通过 shell 执行 `agent-manager send`（会触发不可逆命令审批弹窗）；`sched plan close` 后计划不再触发 `PLAN_ROOT_STAGNANT`，仅在 ROOT 仍存活未归档且进入 `waiting` 时保留一次 `ROOT_INPUT_REQUIRED` 兜底。
 
 ## 2. 保护范围与安全红线
 

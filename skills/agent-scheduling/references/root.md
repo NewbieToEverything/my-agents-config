@@ -51,6 +51,7 @@
 ## 6. 监控、休眠与收件
 
 - `sched tick` 监测 `working` Worker：300s 未变报 `WORKER_STALLED`，1800s 报 `TASK_RUNTIME_EXCEEDED`，仅告警；ROOT 先读再决定继续或 `sched task cancel`。长任务用 `--stall-timeout/--max-runtime` 调整（0 关闭）。
+- ROOT 向启动者汇报进度或发送 `CLOSED` 回执必须使用 MCP `send_session` 工具，严禁通过 shell 执行 `agent-manager send`（会触发不可逆命令审批弹窗）；`sched plan close` 后计划不再触发 `PLAN_ROOT_STAGNANT`，仅在 ROOT 仍存活未归档且进入 `waiting` 时保留一次 `ROOT_INPUT_REQUIRED` 兜底。
 - AM 休眠禁投递；`SENDING` 已预留，不确定先查再决定取消/重开，禁重复发送。tick 聚合上报异常/完工，不催收、不代消费。
 - **OpenCode 收件**：只读 `opencode-am-inbox`；见 `[AM Inbox]` 或 `[AM Inbox 暂缓]` 即运行 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`；`BLOCKED` 先 `--recover`；先处理控制令，无停止/变更指令则续跑；无视提醒 `execute.before` 暂缓 1 次，Fail-Open 防死锁；非 AM/无插件使用原生 idle 推送。
 - 派发给 Worker 的极简合同模板内联 `references/worker-contract.md`。

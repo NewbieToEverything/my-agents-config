@@ -34,3 +34,4 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 - 推进、派单、弹窗与收件读 `references/root.md`；
 - 收尾读 `references/closeout.md`；
 - 选/换模型及额度排查读 `references/models-quota.md`。
+- 收尾时须指示 ROOT 用 MCP `send_session` 回复启动者；启动者核验 `sched plan show` 为 `CLOSED` 且 Worker 清理完毕后，可直接 archive + kill ROOT，不因单条回信缺失无限期干等。
