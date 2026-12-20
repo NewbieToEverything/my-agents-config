@@ -12,6 +12,9 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 
 - `--root-session` 与 `--launcher` 必须使用精确会话 ID，禁猜测；主控发起/委托时必填自身精确 ID，或立即执行 `sched plan set-launcher --project <P> --plan <PLAN> --launcher <MAIN_SID>`。
 - 绑定自身为启动者，使启动期 `waiting`/死亡立即纳入 `ACTIVE` 计划 ROOT 巡检与单跳告警。没有调度计划的 ROOT 不受调度器巡检。
+- **禁止只建 AM 会话不建计划**：未成功执行 `sched plan init` 的会话对调度器不可见，AM 的 `spawned_by` 不会自动唤醒上级；建账失败即停止将其作为 ROOT 推进。
+- **调度器只告警、主控管两类 `waiting`**：`ROOT_INPUT_REQUIRED` 仅做单跳通知（`alert_only_not_stopped`），绝不代点弹窗或自动扩权；启动期普通项目 Trust 与运行期已授权命令权限弹窗均由主控核对后单次放行（不选持久化 `always allow`），涉及新授权、安全边界、凭据或破坏性操作一律交用户。
+- **既有孤儿 ROOT 补救**：若发现未纳管的存量 ROOT，继续按调度推进的立即用其真实 `ROOT_SID` 与 `--launcher` 补执行 `sched plan init` 纳管；不打算纳入调度的去掉 ROOT 定位，按普通会话明确看守人。
 - 命令统一 `sched`（支持 `--json`）；注册项目重名时加 `--project`；具体参数见 `sched <subcmd> --help`。
 
 ## 2. 启动期 Trust 核查
