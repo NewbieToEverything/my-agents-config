@@ -49,7 +49,7 @@ Worker 仅改合同范围/留用户修改；报变更/测试/退出码/产物/�
 - DeepSeek 链`ds-auto-zen`（免费/TUI limit）→`ds-auto-go`（Go）→`ds-auto-official`（不限额；余额异常阻断）。跨项目从请求起点跳过耗尽档，遵守`allowed_models`/禁退让；free 用完后可用 OpenCode，保留原链；Muse/SubQ 仅显式；Go 周/月耗尽不影响两档 rolling。
 - Vercel Hy4 High：profile `vercel-hy4-high`，模型`vercel/tencent/hy4-flash#high`，footer `Build · Tencent Hy4 Flash Vercel AI Gateway · high`。与 OpenCode DeepSeek 并列后备（显式/allowed_models）。探测 credits（`/v1/credits`、`sched quota`的`vercel`/`gateway`窗口），按余额/Token Pass判；`reset_at`仅提示非恢复，须重探或获授权`clear`；未知/耗尽阻断等待。
 - Hy4 全局 worker 最多1会话；占用时其余等待报`MODEL_SESSION_BUSY`或改选 OpenCode DeepSeek，释放自动续派。
-- 订阅锁模：Copilot `claude-haiku-5.5` low（补丁/单测/文档）；Codex `gpt-6-luna` low（攻坚/安全/夹具，状态栏`GPT-6-Luna low`）；AGY `gemini-4-hydrogen` low（实施/构建）。按额度/能力选，耗尽停派；禁自动退让/替未批准模型/跨订阅顶替。
+- 订阅锁模：Copilot `claude-haiku-5.5` low（补丁/单测/文档）；Codex `gpt-6-luna` low（攻坚/安全/夹具，状态栏`GPT-6-Luna low`）；AGY `gemini-helium` low（实施/构建）。按额度/能力选，耗尽停派；禁自动退让/替未批准模型/跨订阅顶替。
 - 受阻进`WAIT_QUOTA`复查；执行中命中 TUI/全局耗尽停入`QUOTA_STOPPED`，聚合通知 Root，不当完工；禁因快照耗尽强杀。仅 DeepSeek 链自动接手（≤2次）；其他由 Root 经`sched task handover`换模型，耗尽硬拒。撤旧资格/核停再启，留 worktree/进度。
 
 ## 6. 安全与收尾 Close Gate
