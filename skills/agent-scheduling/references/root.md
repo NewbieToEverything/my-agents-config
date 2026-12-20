@@ -26,6 +26,7 @@
 
 具体参数以 `sched <cmd> --help` 为准，核心入口与不变式：
 
+- **执行 Worker 必须入账派发**：ROOT 派发任何执行 Worker 必须通过 `sched task submit` 入账，严禁直接调用 `agent-manager spawn` 创建未入 `sched` 账本的旁路子会话；若所需 `--tool` 尚未被 `sched` 支持，立即 `sched plan request-input` 上报阻塞。
 - `sched task submit --plan PLAN --task TASK --tier 1 --mode writable --base SHA --write-scope src/ --body-file TASK.md`：只读任务用 `--mode read-only`；依赖先登记；资源/模型/范围等其余参数见 `--help`。
 - `sched task accept --plan P --task T --summary '结论' --evidence PATH`；`sched task reopen --plan P --task T [--body-file TASK.md]`：验收或重入队。
 - `sched task list --plan P`；`sched task cancel --plan P --task T`：先撤资格/安全中断；需求变更时旧代取消、新代派发。
