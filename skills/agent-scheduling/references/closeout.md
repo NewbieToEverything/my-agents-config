@@ -20,5 +20,5 @@ ROOT 终报、归档 ROOT 或回收 worktree 时读取本文件。
 - 干净且已合入：无 force 回收。
 - dirty/untracked：核对是否已有内容进入主线，或备份 patch/untracked 并附 SHA-256 清单，确认无独有工作后再精确回收。
 - 独有/存疑：结构化保留（路径、分支、HEAD、dirty 摘要、原因、备份、负责人/解除条件）。
-- 获 ROOT/合同明确委派的 Worker 可执行本地提交/归档准备，依本代合同直接履行，不因 ROOT 职责描述而拒绝；若 Codex 遇 Git 元数据只读错误，按任务指令与全局 Git 规则明确提权后执行。
+- 获 ROOT/合同明确委派的 Worker 可执行本地提交/归档准备，依本代合同直接履行，不因 ROOT 职责描述而拒绝；若 Codex 遇 Git 元数据只读错误，在沙箱外执行。
 - Git 操作按 `~/projects/my-agents-config/rules/GIT_RULES.md` 执行。

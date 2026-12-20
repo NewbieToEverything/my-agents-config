@@ -28,4 +28,4 @@ description: Agent Manager 多会话调度：发起/接管/验收/收尾 sched �
 | ROOT 收尾与回收 | `references/closeout.md` |
 | 选模型、`handover`、额度链与配额 | `references/models-quota.md` |
 | Worker 合同（内联） | `references/worker-contract.md` |
-| 角色优先级 | 调度器首行声明及本代合同决定接收者角色/Tier/范围；ROOT-only 分工不套用于 Worker。read-only 仅限制项目工作树/Git；正文明确授权的证据路径及 Tier-2 run-resource/verify-resource 锁内操作仍按合同执行。Worker 不管理 sched 账本；需要 Codex 做本地 Git 写入且遇沙箱只读错误时，任务指令应明确授权其提权执行。 |
+| 角色优先级 | 调度器首行声明及本代合同决定接收者角色/Tier/范围；ROOT-only 分工不套用于 Worker。read-only 仅限制项目工作树/Git；正文明确授权的证据路径及 Tier-2 run-resource/verify-resource 锁内操作仍按合同执行。Worker 不管理 sched 账本；需要 Codex 做本地 Git 写入且遇沙箱只读错误时，在沙箱外执行。 |
