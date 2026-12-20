@@ -9,6 +9,7 @@ ROOT 仅负责拆分、派单、决策、验收、集成与收尾，读取计划
 - 合同/证据/Git 禁含凭据、隐私或隐藏配置。
 - `sched plan show/update-context --plan P`：Context 传入替换、未传保留，仅 ROOT 可写。
 - `sched status --json` 只读；`sched tick` 由 timer 每 5s 调用，禁 Agent 轮询、并行 observer 或重复投递。
+- **ROOT 配额耗尽/失联的接管**：由当前 launcher、当前 ROOT、快照验证的活跃 `main`/`main-*` 或独立操作员执行 `sched plan set-root --plan P --root-session <接替者SID> --reason '<原因>'`；目标须为存活、未归档且非本计划 Worker 的 AM 会话。接管后旧 ROOT 失去计划写权限，`root_history` 留痕，旧 `root_monitor` 告警清空，后续 Worker/任务通知（`_notify`）发往新 ROOT；如需 ROOT 决策/巡检告警也发给接替者，再执行 `sched plan set-launcher --plan P --launcher <接替者SID>`。Worker 直接通过 AM 发给旧 ROOT 的手工消息无法被调度器拦截，新的任务/Worker 应以计划当前 ROOT 为准。
 
 ## 2. 自主推进与结构化决策等待
 
