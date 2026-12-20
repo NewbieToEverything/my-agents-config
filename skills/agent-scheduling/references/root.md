@@ -1,6 +1,6 @@
 # ROOT 接管与推进计划
 
-ROOT 仅负责拆分、派单、决策、验收、集成与收尾，读取计划/证据并做 `sched`/交互；**具体工作（含只读/单步）均派 Worker**。Worker 本代工作、不另派；专项规则不扩权。
+以下职责只约束 ROOT：ROOT 负责拆分、派单、决策、验收、集成与收尾；具体工作由 ROOT 委派。已委派 Worker 依固定角色声明与本代合同直接完成工作，不再拆单。专项规则不扩权。
 
 ## 1. 计划与 Context
 
@@ -29,8 +29,8 @@ ROOT 仅负责拆分、派单、决策、验收、集成与收尾，读取计划
 
 ## 4. Tier-1 与 Tier-2
 
-- **Tier-1**：开发/只读/单测。Git linked worktree 必须属于目标仓库；跨仓库必须分计划或指定目标树；可写任务须有 `base`/写范围；并行无冲突，越界须重新授权。Worker 完工须报告 worktree（含 dirty/untracked 原因），禁留中间产物。
-- **Tier-2**：生产/真机 ADB/Windows/凭据/服务变更。必须声明资源 ID、独占锁，并仅通过以下入口持锁执行：
+- **Tier-1**：开发/只读/单测。Git linked worktree 必须属于目标仓库；跨仓库必须分计划或指定目标树；可写任务须有 `base`/写范围；并行无冲突，越界须重新授权。Worker 完工须报告 worktree（含 dirty/untracked 原因），禁留中间产物。需要 Codex 执行本地 Git 写操作（add/commit/cherry-pick 等）时，任务指令明确授权其在 Git 元数据不可写时提权执行。
+- **Tier-2**：生产/真机 ADB/Windows/凭据/服务变更。read-only 仅表示项目工作树/Git 不可写；正文明确列出的证据路径可按合同写入，已批准操作须声明资源 ID、独占锁并仅通过以下入口持锁执行。空 `write_scope` 不取消正文授权的证据/锁内操作；无明文授权仍禁止执行。需要改仓库时另开 Tier-1 writable 合同。
   `sched task run-resource --plan P --task T --generation G --resource R -- <命令>`
   锁内复验授权/代次/身份/状态/资源；无锁即停，禁替代锁域、跳验或用 probe 冒充持锁。
 - 具体资源锁参数见 `sched task run-resource --help` 与项目本地规则。
