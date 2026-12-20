@@ -16,8 +16,8 @@
 	- 用户隐私信息：包括但不限于用户名、密码、令牌、API 密钥、邮箱、SSH 私钥、会话 cookie、数据库连接串、JWT Secret、加密盐值、云服务 Access Key ID
 - 已安装程序可使用现有凭据完成已授权操作，但**禁止**把凭据内容返回给模型、输出或写入交付文件
 - 自定义全局 skill 的源文件必须放在 `~/projects/my-agents-config/skills`；共享入口使用 `~/.agents/skills` 软链接，平台专用技能只接入对应平台
-- 本机 Agent Manager 管理的任务、会话生命周期与调度统一遵循 `~/projects/my-agents-config/rules/SCHEDULING_RULES.md`（v2 `sched` 入口）。保护当前会话、main/main-*、Hermes 及无关会话；独立会话不启用调度机制。项目规则仅补本地参数或加严。
-- Agent Manager 管理的会话停在 `question`/权限/Trust 等待对话框时，`send_session` 会保持 `held` 并堆积、不会送达，不能用来回答或等待其自动消失；应按 `SCHEDULING_RULES.md` 第 4 节读取当前提示，由 ROOT 或主控核对精确会话、目录、选项与待执行动作后通过原生交互作答并回读确认。已批准且有使用记录的项目/worktree 内、属于既有授权（用户指示、任务合同、读写/构建/测试/Git 状态/差异/提交推送等）的普通目录 Trust 与命令/沙箱执行审批，由 ROOT/主控直接批准放行，不必请示用户、不杀会话；仅该目录/会话、非全局；优先单次/会话级允许，“always allow”/写设置仅限当前已批准目录且不扩大权限，禁改全局/安全设置。Hooks/安全 Trust、越界/扩权/新授权、新目录、凭据/敏感信息、生产/破坏性操作或无法确认的提示，由用户本人处理，禁自动确认、模拟审批或冒充无会话 caller。
+- 本机 Agent Manager 管理的任务、会话生命周期与调度统一遵循 `~/projects/my-agents-config/skills/agent-scheduling/SKILL.md`（按角色读取对应 `references/*.md`；v2 `sched` 入口）。保护当前会话、main/main-*、Hermes 及无关会话；独立会话不启用调度机制。项目规则仅补本地参数或加严。
+- Agent Manager 管理的会话停在 `question`/权限/Trust 等待对话框时，`send_session` 只 `held` 不送达，禁把它当答复或等待其自动消失；按上述 `SKILL.md` 路由到 `references/root.md`，核对精确会话、目录、选项与待执行动作后由 ROOT/主控在授权边界内通过原生交互处理并回读。已批准且已用目录的普通 Trust/命令/沙箱审批可由 ROOT/主控直接放行；Hooks/安全 Trust、新目录、越权扩权、凭据敏感、生产破坏性或存疑提示交用户，禁自动确认、模拟审批或冒充无会话 caller。
 - 使用已配置 RTK 的执行工具时，输出会被压缩；关键结果不完整时，用原始输出或退出码核实
 - **Windows 设备优先使用高版本 PowerShell**：执行命令或脚本时优先使用已安装的最高稳定版 `pwsh`（7.x 优先于 Windows PowerShell 5.1），先核实实际版本；需要 STA/UI 时使用 `pwsh -STA`。仅在脚本明确要求 5.1 或高版本不可用时回退。脚本入口应检测可用版本，不硬编码 `powershell.exe`；不得为满足偏好擅自安装或升级 PowerShell，安装/升级须先征得用户同意。
 - 调研中，关键文献无法获取全文时，告知用户并提供 DOI 或可核实的标识/链接；不得仅凭摘要判断，也不得隐瞒该缺口。暂停依赖该全文的判断，其他独立调研可继续
@@ -37,5 +37,5 @@
 - 执行 Git 提交或网络操作前：读取 `~/projects/my-agents-config/rules/GIT_RULES.md`。
 - 创建、重写或修改 README 前：读取 `~/projects/my-agents-config/rules/README_RULES.md`。
 - 网页获取、交互或 GitHub 网页/API 操作前：读取 `~/projects/my-agents-config/rules/BROWSER_RULES.md`。
-- 在 Agent Manager 管理的会话/工作流中（仅此范围适用），开始、恢复、派单、验收或收尾前读取 `~/projects/my-agents-config/rules/SCHEDULING_RULES.md`。独立会话仅遵守普通全局与项目规则。
+- 在 Agent Manager 管理的会话/工作流中（仅此范围适用），开始、恢复、派单、验收或收尾前读取 `~/projects/my-agents-config/skills/agent-scheduling/SKILL.md`，并按角色/阶段读取对应 `references/*.md`。独立会话仅遵守普通全局与项目规则。
 - 开发或修改 Agent 消息/收件/提醒/推送机制前：读取 `~/projects/my-agents-config/rules/AGENT_MESSAGING_TESTING.md` 并按其强制 E2E 流程执行。

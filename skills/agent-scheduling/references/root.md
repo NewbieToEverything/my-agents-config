@@ -1,0 +1,53 @@
+# ROOT 接管与推进计划
+
+ROOT 仅负责拆分、派单、决策、验收、集成与收尾，读取计划/证据并做 `sched`/交互；**具体工作（含只读/单步）均派 Worker**。Worker 本代工作、不另派；专项规则不扩权。
+
+## 1. 计划与 Context
+
+- 沿用主控预建的计划，不重复 `sched plan init`。计划账本位于 `~/.local/state/agent-scheduler/plans/PROJECT/PLAN.json`；`STATUS.md`、`rules/CURRENT_PHASE.md` 只读，禁手改或另建平行账本。
+- ROOT 记录范围/非目标/约束/决定/事实/阻塞/证据。`Context > 2 KiB` 时裁至 `STATUS.md`；正文 + Context 内联 ≤ 8,000 B，冻结指针 ≤ 64 KiB（Worker 先读），超限拒收。
+- 合同/证据/Git 禁含凭据、隐私或隐藏配置。
+- `sched plan show/update-context --plan P`：Context 传入替换、未传保留，仅 ROOT 可写。
+- `sched status --json` 只读；`sched tick` 由 timer 每 5s 调用，禁 Agent 轮询、并行 observer 或重复投递。
+
+## 2. 自主推进与结构化决策等待
+
+- 已批准范围内阶段推进、ABBA/隔离实测回归（含授权锁内）、脚本选型须直接派单；**禁在阶段边界停下请示**。生产替换/启停、未授权提交推送/删分支、扩围等红线须请示。
+- 仅需新授权或不可自主裁决的范围/阻塞取舍才暂停：先执行 `sched plan request-input` 登记问题/选项，**禁纯文本提问后 `idle`**；答复到达后执行 `sched plan resolve-input`。
+- **禁止轮询/等待**：禁 `sleep`/延时/`wait_for_session`/`wait_session`/循环 `sched task list`/`sched status`/`read_session` 等待。
+- 派单后无验收/审批/可派事项即回 `idle` 等 `sched` 5s tick（working 阻塞推送）。
+
+## 3. 派单、验收与取消
+
+具体参数以 `sched <cmd> --help` 为准，核心入口与不变式：
+
+- `sched task submit --plan PLAN --task TASK --tier 1 --mode writable --base SHA --write-scope src/ --body-file TASK.md`：只读任务用 `--mode read-only`；依赖先登记；资源/模型/范围等其余参数见 `--help`。
+- `sched task accept --plan P --task T --summary '结论' --evidence PATH`；`sched task reopen --plan P --task T [--body-file TASK.md]`：验收或重入队。
+- `sched task list --plan P`；`sched task cancel --plan P --task T`：先撤资格/安全中断；需求变更时旧代取消、新代派发。
+- ROOT 必须核验 `TASK_FINISHED` 的代码/实测/证据才释放依赖；禁止仅以 `plan close` 代替逐项核验；核验覆盖全计划含前代。
+
+## 4. Tier-1 与 Tier-2
+
+- **Tier-1**：开发/只读/单测。Git linked worktree 必须属于目标仓库；跨仓库必须分计划或指定目标树；可写任务须有 `base`/写范围；并行无冲突，越界须重新授权。Worker 完工须报告 worktree（含 dirty/untracked 原因），禁留中间产物。
+- **Tier-2**：生产/真机 ADB/Windows/凭据/服务变更。必须声明资源 ID、独占锁，并仅通过以下入口持锁执行：
+  `sched task run-resource --plan P --task T --generation G --resource R -- <命令>`
+  锁内复验授权/代次/身份/状态/资源；无锁即停，禁替代锁域、跳验或用 probe 冒充持锁。
+- 具体资源锁参数见 `sched task run-resource --help` 与项目本地规则。
+
+## 5. 会话读取、弹窗与审批
+
+- **会话读取强制入口**：AM 会话状态/输出/弹窗必须用 `read_session`（MCP `agent-manager/read_session`；无 MCP 用 `agent-manager read <session-id>`）。仅 `read_session` 不可用或原生交互前核对 `am_<session_id>` 精确 pane 时，可用 `tmux list-panes`/`capture-pane` 辅助；交互后必须用 `read_session` 回读。
+- 弹窗（`question`/Trust/权限/沙箱）：
+  - `question` 时 `send_session`/队列只保持 `held` 并堆积，不送达，禁把它当作答复或等待其自动消失；
+  - 用 `read_session` 读选项，ROOT/主控核对归属、目录、选项、`am_<session_id>` 精确 pane（`tmux list-panes -a`）与待执行动作后，通过 `tmux send-keys` 作答并验证回到 `working`；
+  - 禁冒充无会话 caller 调 `agent-manager type`，禁投凭据、敏感值或批量模糊键；`held` 关闭后查 `message_status`。
+- **普通审批直接放行边界**：已批准且有使用记录的项目/worktree 内、属于既有授权（用户指示、任务合同、读写/构建/测试/Git 状态/差异/提交推送等）的普通目录 Trust 与命令/沙箱执行审批，由 ROOT/主控直接批准放行，不必请示用户、不杀会话；仅该目录/会话、非全局；优先单次/会话级允许，`always allow`/写设置仅限当前已批准目录且不扩大权限，禁改全局/安全设置。
+- **必须交用户本人处理**：越界/扩权/新授权、Hooks/安全 Trust、新目录、凭据/敏感信息、生产/破坏性操作、存疑或无法确认的提示；预置可见终端/命令报阻塞，禁自动确认、模拟审批；主控转达、ROOT 核验。
+- 启动前核对 pane/footer；额度检查见 `references/models-quota.md`。
+
+## 6. 监控、休眠与收件
+
+- `sched tick` 监测 `working` Worker：300s 未变报 `WORKER_STALLED`，1800s 报 `TASK_RUNTIME_EXCEEDED`，仅告警；ROOT 先读再决定继续或 `sched task cancel`。长任务用 `--stall-timeout/--max-runtime` 调整（0 关闭）。
+- AM 休眠禁投递；`SENDING` 已预留，不确定先查再决定取消/重开，禁重复发送。tick 聚合上报异常/完工，不催收、不代消费。
+- **OpenCode 收件**：只读 `opencode-am-inbox`；见 `[AM Inbox]` 或 `[AM Inbox 暂缓]` 即运行 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`；`BLOCKED` 先 `--recover`；先处理控制令，无停止/变更指令则续跑；无视提醒 `execute.before` 暂缓 1 次，Fail-Open 防死锁；非 AM/无插件使用原生 idle 推送。
+- 派发给 Worker 的极简合同模板内联 `references/worker-contract.md`。

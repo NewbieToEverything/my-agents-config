@@ -1,0 +1,29 @@
+---
+name: agent-scheduling
+description: Agent Manager 多会话调度：发起/接管/验收/收尾 sched 计划、处理 AM question/Trust/权限弹窗、派发 Tier-1/Tier-2 Worker、模型额度与 Close Gate。用于主控（main-*）预建计划、ROOT 推进/收尾、Worker 合同及调度问题。
+---
+
+# Agent 调度（AM）
+
+## 适用范围
+
+- 仅 AM 管理的会话/工作流适用；独立 CLI/tmux 等无 AM 进程的会话不启用调度，禁调度/冒充/接触队列。
+- 归属按绑定/快照；授权维护可独立；项目规则只可补本地参数或加严，不得放宽本 Skill；专项规则不扩权。
+
+## 全员通用安全红线
+
+- 保护当前会话、ROOT、`main`、`main-*`、Hermes 及无关会话；仅控本计划 Worker 精确 ID。
+- 禁改 AM DB/schema，禁读取或暴露凭据、隐私及隐藏配置。
+- 禁轮询/等待：禁 `sleep`/延时/`wait_for_session`/`wait_session`/循环 `sched task list`/`sched status`/`read_session`；派单后无验收/审批/可派事项即回 `idle` 等 `sched` 5s tick。
+- AM 状态/输出/弹窗必用 `read_session`（MCP 或 `agent-manager read <session-id>`）；弹窗核对精确会话/目录/选项后按授权边界处理；安全/Hooks/新目录/扩权/凭据/生产破坏性/存疑交用户，禁自动确认、模拟审批或冒充无会话 caller。
+- 子命令参数见 `sched <subcmd> --help`。
+
+## 按角色/阶段路由（按需读取）
+
+| 场景 | 读取 |
+| --- | --- |
+| 主控预建账与启动期 Trust | `references/launcher.md` |
+| ROOT 推进、派单、验收与收件 | `references/root.md` |
+| ROOT 收尾与回收 | `references/closeout.md` |
+| 选模型、`handover`、额度链与配额 | `references/models-quota.md` |
+| Worker 合同（内联） | `references/worker-contract.md` |
