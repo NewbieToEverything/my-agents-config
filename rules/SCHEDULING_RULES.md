@@ -35,7 +35,8 @@ Worker 仅改合同范围/留用户修改；报变更/测试/退出码/产物/�
 
 - Tier-1：开发/只读/单测；Git 独立 linked worktree 须属目标仓库，跨仓库分计划或指定目标树；可写须 base/写范围；并行无冲突/越界重授权。Worker 完工如实报 worktree（含dirty/untracked原因），禁留中间产物；ROOT 核对全计划含前代，不得以 plan close 代核对。
 - Tier-2：生产/真机ADB/Windows/凭据/服务变更；声明资源ID、独占锁；`sched task run-resource --plan P --task T --generation G --resource R -- <命令>`，锁内复验授权/代次/身份/状态/资源；无锁即停，禁替代锁域/跳验/仅凭probe称持锁。
-- 弹窗（question/Trust/权限/沙箱）：`question`时`send_session`/队列只`held`不送达，禁作答复/等消失；用`read_session`/`tmux capture-pane`读选项，ROOT/主控核对归属/目录/`am_<session_id>`精确 pane（`tmux list-panes -a`）后`tmux send-keys`作答并验 working；禁冒充无会话 caller 调`agent-manager type`、投凭据/敏感值/批量模糊键；held 关闭后查`message_status`。已批准且已用目录内既有授权动作（合同/读写/构建/测试/Git），普通目录 Trust/命令审批 ROOT/主控直接放行，不请示/杀会话；优先单次/会话级；always allow/写设置仅已批准目录、不扩权，禁全局/安全设置。
+- 会话读取强制入口：ROOT、主控及 Worker 查询 AM 管理的 Worker/ROOT 等会话状态、当前输出或 question/Trust/权限选项时，必须使用 Agent Manager 的 `read_session`（MCP `agent-manager/read_session`；无 MCP 时用 `agent-manager read <session-id>`），不得以 `tmux capture-pane` 作为常规状态/提示读取手段（含 AGY ROOT 查询 Worker）。仅当 `read_session` 不可用，或执行 `tmux send-keys` 原生交互前必须核对 `am_<session_id>` 精确 pane 归属时，才可用 `tmux list-panes -a`/`capture-pane` 辅助，并在交互后用 `read_session` 回读确认。
+- 弹窗（question/Trust/权限/沙箱）：`question`时`send_session`/队列只`held`不送达，禁作答复/等消失；用`read_session`读选项，ROOT/主控核对归属/目录/`am_<session_id>`精确 pane（`tmux list-panes -a`）后`tmux send-keys`作答并验 working；禁冒充无会话 caller 调`agent-manager type`、投凭据/敏感值/批量模糊键；held 关闭后查`message_status`。已批准且已用目录内既有授权动作（合同/读写/构建/测试/Git），普通目录 Trust/命令审批 ROOT/主控直接放行，不请示/杀会话；优先单次/会话级；always allow/写设置仅已批准目录、不扩权，禁全局/安全设置。
 - 越界/扩权/新授权、Hooks/安全 Trust、新目录、凭据/敏感信息、生产/破坏性操作或存疑提示归用户：预置可见终端/命令报阻塞，禁自动确认/模拟审批；主控记录转达用户答复，ROOT 核验。
 - 模型/额度见§5；启动核pane/footer。
 - `sched tick`监测`working` worker：300s未变报`WORKER_STALLED`，1800s 报`TASK_RUNTIME_EXCEEDED`，仅告警；ROOT 先读会话再定继续/`sched task cancel`，长任务用`--stall-timeout/--max-runtime`调（0关）。
