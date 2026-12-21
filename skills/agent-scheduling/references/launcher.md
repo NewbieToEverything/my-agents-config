@@ -32,10 +32,9 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 
 ## 3. 首条合同
 
-主控发给 ROOT 的首条合同须写明 `project` 与已预建的 `plan` ID，并点名指示 ROOT：
+主控发给 ROOT 的首条合同须写明 `project` 与已预建的 `plan` ID；禁止开场罗列全生命周期十余份必读文档，只给 2 个入口：`sched plan show` 与当前任务的唯一操作 runbook（ROOT 为 `references/root.md`），并点名指示 ROOT：
 
-- 直接读取并沿用该计划派单，**不再重复执行 `sched plan init`**；
-- 推进、派单、弹窗与收件读 `references/root.md`；
-- 收尾读 `references/closeout.md`；
-- 选/换模型及额度排查读 `references/models-quota.md`。
+- 执行 `sched plan show` 读取并沿用该计划派单，**不再重复执行 `sched plan init`**；只按该 runbook 推进、派单、弹窗与收件；
+- `references/closeout.md` 仅在验收完成后收尾阶段按需读取；
+- 计划已锁定 `allowed_models` 时，首条消息显式声明“已锁定模型，跳过 models-quota.md / rules/MODELS.md 与 sched quota status”；未锁定时选/换模型及额度排查再按需读 `references/models-quota.md`。
 - 收尾时须指示 ROOT 用 MCP `send_session` 回复启动者；启动者核验 `sched plan show` 为 `CLOSED` 且 Worker 清理完毕后，可直接 archive + kill ROOT，不因单条回信缺失无限期干等。
