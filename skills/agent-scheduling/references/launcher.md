@@ -21,6 +21,7 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 - 涉及非 sched v2 原生工具（如 `pi`）时，主控须在 `plan init` 前运行 `--help` 核实精确 `agent-manager spawn` 与执行参数，将完整可执行命令写入 `--facts` 并同步项目入口卡；不得让 ROOT 翻 sched 源码或历史 `closeout/` 查参数。
 - ROOT 准备阶段已严重偏航、上下文膨胀，或主控刚重构完项目入口卡时，须归档清理旧计划与旧 ROOT 会话，再新建干净 ROOT 重开；禁止在旧会话上打补丁续跑。
 - ROOT 在 working 循环中偏航且排队消息未消费时，主控须立即 mid-turn steer；若不可用，先中断当前回合再投递指令。
+- **收到 `PLAN_ROOT_PREP_TIMEOUT` 后主动止损**：立即 `read_session` 核对；若 ROOT 仍在反复读文档/工具输出、尚未写出 `BODY.md` 提交任务，禁止只观望回复“无需操作”，须立即发起 mid-turn `steer` 叫停考古，要求 ROOT 在当前回合内写出最小 `BODY.md` 并执行 `sched task submit`，或立刻 `sched plan request-input`；若 `steer` 不可用，先中断当前回合再投递指令。
 
 ## 2. 启动期 Trust 核查
 
