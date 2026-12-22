@@ -32,7 +32,7 @@ description: 创建或修改 Docker 镜像、Compose 部署及 VS Code Dev Conta
 
 ## 完成标准
 
-1. 请求涉及的声明式配置已落地且解析通过，版本、端口、权限和持久化设置有依据。
+1. 请求涉及的声明式配置已落地且解析通过，版本、端口、权限和持久化设置有依据（含 bind mount 源目录由宿主用户预创建并设置 `create_host_path: false`，防 Docker 以 root 自动创建；见[构建与 Compose](references/compose-build.md)）。
 2. 在任务需要运行验证时，确认构建或下载的实际退出结果，服务状态和代表性输入输出符合要求；版本命令成功不能替代真实工作流。
 3. GPU、Dev Container 和容器内 Git/SSH 只验收实际启用的能力，细则见相应材料。
 4. 修复本次改动造成的问题并重验受影响部分；已通过的无关验证不重复运行。不因日志停止刷新就认定构建失败。

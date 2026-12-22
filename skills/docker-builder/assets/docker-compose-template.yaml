@@ -23,8 +23,11 @@ services:
       - "127.0.0.1:<端口>:<容器端口>"
 
     # ── 必填：项目目录与环境变量文件都要显式挂载 ──
+    # 宿主 bind mount 源目录须事先由宿主当前用户创建；建议长语法并设置
+    # create_host_path: false，避免缺失路径被 Docker daemon 以 root 自动创建。
     volumes:
       - ./<项目数据目录>:/<容器内路径>
+      # 或：- type: bind / source: ./<项目数据目录> / target: /<容器内路径> / bind: {create_host_path: false}
 
     environment:
       - NVIDIA_VISIBLE_DEVICES=all          # GPU 容器

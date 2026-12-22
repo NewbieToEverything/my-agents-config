@@ -100,6 +100,24 @@ docker build -t <名字>:latest -f Dockerfile.local \
 ```
 落地后必须验证：`docker run --rm <名字>:latest sh -c 'id -u; id -g'` 与 `docker run --rm <名字>:latest stat -c "%u:%g" <应用目录>`，确认用户与属主都已切换。这样 bind mount 里产生的文件归宿主用户所有，日后删除/移动无需 sudo。
 
+#### bind mount 源目录权限（防 root-owned 残留）
+
+- `user: "<UID>:<GID>"` 只约束容器内进程，**不控制 Docker daemon 对缺失 bind mount 源路径的自动创建**。短语法 `./path:/container` 在宿主 `path` 不存在时，会由 Docker daemon 以 `root:root` 创建空目录；之后非 root 宿主用户无法删除/重命名（尤其 worktree 清理会卡住）。
+- 规则：
+  1. 所有指向宿主项目目录/缓存目录的 bind mount 源目录，调用 `docker compose up/run` 前必须由**宿主当前用户**预创建（例如项目入口脚本在调用 compose 前 `umask 077; mkdir -p <dirs>`，并校验路径不是 symlink、存在且当前用户可写；不可写则 fail-closed 提示修正属主，不要在脚本内自动 `sudo`）。
+  2. Compose 中显式使用长语法并关闭自动创建，使缺失目录直接失败而不是生成 root-owned 目录：
+     ```yaml
+     volumes:
+       - type: bind
+         source: ./path
+         target: /container/path
+         bind:
+           create_host_path: false
+     ```
+     （只读挂载同样写 `read_only: true` 和 `create_host_path: false`。）
+  3. 验证真实容器在挂载目录中创建的文件属主为宿主 `UID:GID`；Compose 解析（`docker compose config`）和缺失源目录时的 fail-closed 行为都应留测试/证据。
+  4. 历史遗留的 root-owned 目录只能由有权限用户（如用户本人输入 sudo）清理，Agent 不自动提权。
+
 ## 内存探测与上限
 
 Docker 的内存限制会约束容器；应用若按宿主机内存估算缓存，可能超过该限额并触发 OOM。不能因此一律取消 `mem_limit` 或 `deploy.resources.limits`。核对实际生效的容器限额及应用内存探测逻辑，再同时设置合理的容器预算和应用缓存/低内存参数（如应用确实支持的 `LOW_RAM`）。不能假定所有应用支持同名参数。
