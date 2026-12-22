@@ -1,11 +1,11 @@
 # 模型与额度
 
-ROOT 选模型、执行 `sched task handover` 或排查额度时读取本文件。
+选模型、`sched task handover` 或排查额度时读取本文件。
 
 ## 1. 共享状态与命令
 
 - 共用 `~/.local/state/agent-scheduler/model-quota.json` 与 `quota-overrides.json`；探针只读、脱敏、单写者。
-- `sched quota status|refresh` 查询/重探；`sched quota mark-exhausted|clear` 按需标记或授权清理；参数以 `sched quota --help` 为准。
+- `sched quota status|refresh` 查询/重探；`sched quota mark-exhausted|clear` 按需标记或授权清理；参数见 `sched quota --help`。
 - 额度耗尽必须阻断；`reset_at` 仅作提示，须标记后重探或经授权 `clear`。未知/Copilot 缓存可用但不可派。
 
 ## 2. 模型与额度链
@@ -19,5 +19,5 @@ ROOT 选模型、执行 `sched task handover` 或排查额度时读取本文件�
 
 - 受阻 `WAIT_QUOTA` 复查；TUI/全局耗尽 `QUOTA_STOPPED`，聚合报 ROOT，非完工；禁因快照耗尽强杀。
 - 仅 DeepSeek 链自动接手（≤2 次）；其他由 ROOT 经 `sched task handover` 换模型，耗尽硬拒。
-- `sched task handover --plan P --task T --model ID [--note TEXT]` 或 `--profile opencode-deepseek`：核额度、撤旧代、停回读并复用 worktree，保留任务 ID、增加代次；具体参数见 `sched task handover --help`。
+- `sched task handover --plan P --task T --model ID [--note TEXT]` 或 `--profile opencode-deepseek`：核额度、撤旧代、停回读并复用 worktree，保留任务 ID、增加代次；参数见 `sched task handover --help`。
 - 撤资格/核停后再重启，保留 worktree 与进度。
