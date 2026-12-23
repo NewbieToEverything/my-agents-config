@@ -47,7 +47,9 @@ DEFAULT_RECEIVE_REGEX = r"agent-manager-cli\s+receive\b"
 DEFAULT_CODEX_DEBUG_LOG = "~/.local/state/agent-scheduler/codex-am-inbox.log"
 DEFAULT_AGY_DEBUG_LOG = "~/.local/state/agent-scheduler/agy-am-inbox.log"
 DEFAULT_CODEX_FOOTER = "GPT-6-Luna low"
-DEFAULT_AGY_FOOTER = "Gemini Neon (High)"
+DEFAULT_AGY_FOOTER = "Gemini Helium (Low)"
+DEFAULT_AGY_MODEL = "gemini-helium-low"
+DEFAULT_AGY_EFFORT = "low"
 
 # Expected event expressions: comma-separated terms are AND requirements; `|`
 # inside a term means any of its alternatives; a trailing `*` matches a prefix.
@@ -2046,6 +2048,33 @@ def _call_end_ms(tc: ToolCall) -> Optional[int]:
     return tc.completed_ms if tc.completed_ms is not None else tc.created_ms
 
 
+_COMPLETED_TASK_STATUSES = {
+    "completed",
+    "complete",
+    "done",
+    "success",
+    "succeeded",
+    "finished",
+}
+
+
+def _task_step_completed_ms(tc: ToolCall) -> Optional[int]:
+    """Return a task step's completion timestamp if it is provably completed."""
+    if tc.kind != "task":
+        return None
+    status = (tc.state_status or "").strip().lower()
+    completed = (
+        tc.completed_ms is not None
+        or tc.exit_code is not None
+        or status in _COMPLETED_TASK_STATUSES
+    )
+    if not completed:
+        return None
+    if tc.completed_ms is not None:
+        return tc.completed_ms
+    return tc.created_ms if tc.created_ms is not None else None
+
+
 def _sample_brief(s: InboxSample) -> dict:
     return {
         "t_ms": s.t_ms,
@@ -2208,8 +2237,18 @@ def evaluate_busy_run(data: BusyRunData, adapter: Adapter) -> dict:
     detail["task_calls_count"] = len(task_calls)
     detail["task_steps_order"] = [tc.task_step for tc in task_calls]
 
-    # Mid-task receive: first claimed receive must start before all task steps
-    # are done and before the turn finishes.
+    # Burst must start only after the long turn actually started: at least one
+    # task step completed before burst_start.
+    task_steps_before_burst = 0
+    for tc in task_calls:
+        done_ms = _task_step_completed_ms(tc)
+        if done_ms is not None and done_ms <= data.burst_start_ms:
+            task_steps_before_burst += 1
+    checks["burst_after_turn_started"] = task_steps_before_burst >= 1
+    detail["task_steps_before_burst"] = task_steps_before_burst
+
+    # Mid-task receive: first claimed receive must start after at least one
+    # task step, before all task steps are done and before the turn finishes.
     first_claimed = claimed[0] if claimed else None
     first_claimed_start = first_claimed["start_ms"] if first_claimed else None
     steps_before = 0
@@ -2227,6 +2266,7 @@ def evaluate_busy_run(data: BusyRunData, adapter: Adapter) -> dict:
     checks["receive_called_mid_task"] = bool(
         first_claimed is not None
         and first_claimed_start is not None
+        and steps_before > 0
         and steps_before < data.total_steps
         and (turn_finished_ms is None or first_claimed_start < turn_finished_ms)
         and (zero_ms is None or first_claimed_start < zero_ms)
@@ -2452,6 +2492,7 @@ class Config:
     work_root_base: str = "/tmp/opencode"
     footer_timeout: float = 90.0
     task_start_timeout: float = 60.0
+    turn_start_timeout: float = 120.0
     run_timeout: float = 240.0
     probe_timeout: float = 5.0
     send_timeout: float = 30.0
@@ -2548,10 +2589,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=_HelpFormatter,
         epilog=(
-            "agy-am-inbox 默认在隔离 work_root 创建临时 PATH wrapper，调用真实 agy 时追加 session-only "
-            "--settings '{\"trustedWorkspaces\":[\"<当前测试会话精确 cwd>\"]}'，仅预信任本次测试 workspace "
-            "精确路径（不写生产 settings.json/profile，不信任父目录或其他目录，保留 workspace 信任弹窗"
-            "检测与 fail-fast）；opencode/codex 不启用 wrapper、不改 PATH。"
+            "agy-am-inbox 默认在隔离 work_root 创建临时 PATH wrapper，调用真实 agy 时追加 "
+            f"--model {DEFAULT_AGY_MODEL} --effort {DEFAULT_AGY_EFFORT}（footer 默认 {DEFAULT_AGY_FOOTER}）"
+            " 与 session-only --settings '{\"trustedWorkspaces\":[\"<当前测试会话精确 cwd>\"]}'，仅预信任"
+            "本次测试 workspace 精确路径（不写生产 settings.json/profile，不信任父目录或其他目录，保留 "
+            "workspace 信任弹窗检测与 fail-fast）；opencode/codex 不启用 wrapper、不改 PATH。"
         ),
     )
     p.add_argument("--scenario", action="append", choices=["A", "B", "C"], dest="scenarios",
@@ -2579,6 +2621,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--work-root-base", default="/tmp/opencode", help="隔离临时目录父目录")
     p.add_argument("--footer-timeout", type=float, default=90.0, help="等待 footer 超时（秒）")
     p.add_argument("--task-start-timeout", type=float, default=60.0, help="等待 working+pending=0 超时（秒）")
+    p.add_argument("--turn-start-timeout", type=float, default=120.0, help="等待确认长轮次已开始（transcript 出现已完成任务步骤）超时（秒）")
     p.add_argument("--run-timeout", type=float, default=240.0, help="单次场景运行超时（秒）")
     p.add_argument("--probe-timeout", type=float, default=5.0, help="只读 snapshot/inbox-count 调用超时（秒）")
     p.add_argument("--send-timeout", type=float, default=30.0, help="send 调用超时（秒）")
@@ -2638,6 +2681,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
         work_root_base=args.work_root_base,
         footer_timeout=args.footer_timeout,
         task_start_timeout=args.task_start_timeout,
+        turn_start_timeout=args.turn_start_timeout,
         run_timeout=args.run_timeout,
         probe_timeout=args.probe_timeout,
         send_timeout=args.send_timeout,
@@ -2860,9 +2904,10 @@ class E2ERunner:
         """Create a session-only PATH wrapper for agy (agy mechanism only).
 
         The wrapper resolves the current workspace at invocation time and
-        appends ``--settings '{"trustedWorkspaces":["<exact cwd>"]}'`` to the
-        real agy invocation. It never writes production settings/profile and
-        never trusts parent/unrelated directories.
+        appends ``--model gemini-helium-low --effort low`` plus
+        ``--settings '{"trustedWorkspaces":["<exact cwd>"]}'`` to the real agy
+        invocation. It never writes production settings/profile and never
+        trusts parent/unrelated directories.
         """
         if not getattr(self.adapter, "agy_workspace_trust_wrapper", False):
             return None
@@ -2882,13 +2927,21 @@ class E2ERunner:
             "import os\n"
             "import sys\n"
             f"REAL_AGY = {real_agy!r}\n"
+            f"AGY_MODEL = {DEFAULT_AGY_MODEL!r}\n"
+            f"AGY_EFFORT = {DEFAULT_AGY_EFFORT!r}\n"
             "workspace = os.path.realpath(os.getcwd())\n"
             "settings = json.dumps(\n"
             "    {'trustedWorkspaces': [workspace]},\n"
             "    ensure_ascii=False,\n"
             "    separators=(',', ':'),\n"
             ")\n"
-            "os.execv(REAL_AGY, [REAL_AGY] + sys.argv[1:] + ['--settings', settings])\n"
+            "os.execv(\n"
+            "    REAL_AGY,\n"
+            "    [REAL_AGY] + sys.argv[1:] + [\n"
+            "        '--model', AGY_MODEL, '--effort', AGY_EFFORT,\n"
+            "        '--settings', settings,\n"
+            "    ],\n"
+            ")\n"
         )
         with open(wrapper_path, "w", encoding="utf-8") as fh:
             fh.write(script)
@@ -2899,8 +2952,14 @@ class E2ERunner:
             "wrapper_dir": wrapper_dir,
             "wrapper_path": wrapper_path,
             "real_agy": real_agy,
+            "model": DEFAULT_AGY_MODEL,
+            "effort": DEFAULT_AGY_EFFORT,
         }
-        self.log("agy: 已创建临时 session-only workspace 信任 wrapper（精确当前目录，不改生产配置，保留弹窗检测）")
+        self.log(
+            "agy: 已创建临时 session-only workspace 信任与模型 wrapper"
+            f"（--model {DEFAULT_AGY_MODEL} --effort {DEFAULT_AGY_EFFORT}，"
+            "精确当前目录 trustedWorkspaces，不改生产配置，保留弹窗检测）"
+        )
         return dict(self.agy_wrapper_info)
 
     def create_debug_profile(self) -> None:
@@ -3102,6 +3161,38 @@ class E2ERunner:
     def export_transcript(self, sid: str, workspace: str) -> Tuple[ParsedTranscript, dict]:
         return self.adapter.export_transcript(self, sid, workspace)
 
+    def wait_turn_started(self, sid: str, workspace: str) -> Tuple[bool, int, Optional[str]]:
+        """Wait until the transcript proves the long turn has actually started.
+
+        Requires at least one completed task step (kind == "task" and completed
+        / has a completion timestamp) via read-only transcript polling. Never
+        sends any control command to the session.
+        """
+        deadline = time.monotonic() + self.cfg.turn_start_timeout
+        last_error: Optional[str] = None
+        steps_completed = 0
+        while True:
+            try:
+                parsed, _meta = self.export_transcript(sid, workspace)
+                steps_completed = sum(
+                    1 for tc in parsed.tool_calls
+                    if _task_step_completed_ms(tc) is not None
+                )
+                if steps_completed >= 1:
+                    return True, steps_completed, None
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                msg = (
+                    f"任务未在 {self.cfg.turn_start_timeout}s 内确认长轮次已开始"
+                    "（transcript 无已完成任务步骤）"
+                )
+                if last_error:
+                    msg += f"; last_error={last_error}"
+                return False, steps_completed, msg
+            time.sleep(min(0.5, max(0.05, remaining)))
+
     # ---- busy scenarios A/B -----------------------------------------------
 
     def make_error_report(self, tag: str, kind: str, errors: List[str], started_ms: int) -> dict:
@@ -3203,6 +3294,11 @@ class E2ERunner:
                 last = samples[-1].to_dict() if samples else None
                 setup_errors.append(f"任务未在 {self.cfg.task_start_timeout}s 内进入 working 且 pending=0: {last}")
                 raise RuntimeError("任务启动等待失败")
+            turn_ok, turn_steps, turn_err = self.wait_turn_started(sid, workspace)
+            if not turn_ok:
+                setup_errors.append(turn_err or "长轮次开始等待失败")
+                raise RuntimeError("长轮次开始等待失败")
+            self.log(f"{tag}: 已确认长轮次开始（已完成任务步骤数={turn_steps}），随后发送 burst")
             pre = self.sample_session(sid, note="pre_burst")
             add_sample(pre)
             if pre.status != "working" or pre.pending != 0:
@@ -4077,12 +4173,16 @@ def print_dry_run(cfg: Config, adapter: Adapter) -> int:
         f"c_mode={adapter.c_mode} terminal_statuses={','.join(adapter.terminal_statuses)}"
     )
     print(f"expected_debug_events={','.join(cfg.expected_debug_events)} forbidden={','.join(cfg.forbidden_debug_events)} empty_event={cfg.empty_debug_event}")
-    print(f"footer={cfg.footer!r}")
+    print(
+        f"footer={cfg.footer!r} task_start_timeout={cfg.task_start_timeout}s "
+        f"turn_start_timeout={cfg.turn_start_timeout}s"
+    )
     if adapter.c_mode == "hook-command":
         print(f"codex_home={cfg.codex_home} agy_root={cfg.agy_root} hook_script={cfg.hook_script or '<discover>'} hook_config={cfg.hook_config or '<discover>'}")
     if getattr(adapter, "agy_workspace_trust_wrapper", False):
         print(
             "agy_workspace_trust_wrapper=session-only（work_root 下临时 agy PATH wrapper：调用真实 agy 追加 "
+            f"--model {DEFAULT_AGY_MODEL} --effort {DEFAULT_AGY_EFFORT} 与 "
             "--settings '{\"trustedWorkspaces\":[\"<当前测试会话精确 cwd>\"]}'；不改生产 settings.json/profile，"
             "动态按各场景 cwd 取值；保留信任弹窗检测 fail-fast）"
         )
@@ -4098,9 +4198,21 @@ def print_dry_run(cfg: Config, adapter: Adapter) -> int:
         profile_line = f"  1) 无可复制 base profile → agent-manager env set {cfg.debug_profile} 仅设置 {cfg.debug_env}{profile_suffix}（不打印值）"
     print(profile_line)
     if getattr(adapter, "agy_workspace_trust_wrapper", False):
-        print("  1b) 在隔离 work_root 创建可执行临时 agy wrapper（shutil.which('agy') 解析真实绝对路径；缺失则 setup 失败留证；wrapper 运行时按 pwd -P/等价当前目录生成 --settings JSON 并保留原参数）")
-    print(f"  2) 场景 A 连续 {cfg.a_repeat} 次独立会话：启动等待 footer（适配器启动阻塞弹窗只检测不代点，命中即停并留证）→任务(working+pending=0)→连发 3 条→即时采样→高频 snapshot+inbox-count→debug 事件→transcript→硬断言")
-    print("  3) 场景 B：同流程发 1 条停止控制令，断言中段 receive、提前终止、STOPPED 标记、pending 1→0、无 idle 兜底")
+        print(
+            "  1b) 在隔离 work_root 创建可执行临时 agy wrapper（shutil.which('agy') 解析真实绝对路径；缺失则 setup 失败留证；"
+            f"wrapper 追加 --model {DEFAULT_AGY_MODEL} --effort {DEFAULT_AGY_EFFORT}，运行时按 pwd -P/等价当前目录"
+            "生成 --settings JSON 并保留原参数）"
+        )
+    print(
+        f"  2) 场景 A 连续 {cfg.a_repeat} 次独立会话：启动等待 footer（适配器启动阻塞弹窗只检测不代点，命中即停并留证）"
+        f"→任务(working+pending=0)→等待 transcript 出现已完成任务步骤（turn_start_timeout={cfg.turn_start_timeout}s，"
+        "超时 setup 失败且不发 burst）→连发 3 条→即时采样→高频 snapshot+inbox-count→debug 事件→transcript→硬断言"
+        "（含 burst_after_turn_started 与 steps_before_first_receive>0）"
+    )
+    print(
+        "  3) 场景 B：同流程确认长轮次已开始（至少 1 个已完成任务步骤）后发 1 条停止控制令，断言中段 receive"
+        "（steps_before_first_receive>0）、提前终止、STOPPED 标记、pending 1→0、无 idle 兜底"
+    )
     if adapter.c_mode == "hook-command":
         print("  4) 场景 C（hook-command）：移除 AM 身份环境变量，fake CLI wrapper，直接以非 AM 输入模拟调用已安装 hook（不启动真实 Codex/agy 会话），断言静默退出/零调用/无报错/无 debug 日志新增/无残留")
     else:

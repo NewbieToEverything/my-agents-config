@@ -10,19 +10,20 @@
 
 ### A 忙态 3 条积压中段排空并继续完成任务
 - 连续 3 次干净独立会话/目录复跑，3/3 PASS；任一次失败不得用成功次覆盖。
-- 12–18 步只读多步任务，每步单独调用 shell；发消息前确认 `status=working` 且任务自身 `pending=0`；working 中一次连发 3 条（`E2E-MID-1/2/3`）。
+- 12–18 步只读多步任务，每步单独调用 shell；发消息前确认 `status=working` 且任务自身 `pending=0`，并确认长轮次已实际开始/推进（transcript 已出现至少 1 个已完成任务步骤，不得与轮次同时开始发送）；working 中一次连发 3 条（`E2E-MID-1/2/3`）。
 - 硬断言：
   1. 机制日志含注入/steer/defer 或等效事件（默认 `AFTER_APPEND`、`STEER_SENT`；记录 `BEFORE_DEFER`/`BEFORE_FAILOPEN`），无 `STEER_ERR`。
   2. 立即只读采样 `pending=3` 且 `status=working`。
-  3. transcript 证实模型在剩余任务步骤未完成前主动执行 `receive`（记录 receive 前已执行步数/总步数）。
+  3. transcript 证实模型在剩余任务步骤未完成前主动执行 `receive`，且 `steps_before_first_receive > 0`（消息在轮次开始后发送、模型中段才 receive；记录 receive 前已执行步数/总步数）。
   4. 发送前至清空状态持续 `working`，无 `idle/finished` 回落与原生投递兜底。
   5. `pending` 实际按 3→2→1→0 由 receive 清空（采样与 claimed 结果/正文/ID 可复查）。
   6. 清空后继续完成剩余步骤，输出 `E2E-A-DONE`，最终回复确认已收到 3 条消息。
   7. 清零后日志出现 `EMPTY`（或等效事件），无额外提醒/defer/steer；无重复 receive（允许至多一次确认 `EMPTY` 的 receive，之后不得再调用）。
+  8. `burst_after_turn_started`：burst_start 前至少完成 1 个任务步骤（记录 `task_steps_before_burst`）；等待任务步骤进度可按机制用只读 transcript 轮询（可配超时，超时 setup 失败并 fail-fast 清理），不得向会话发送额外控制指令。
 
 ### B 忙态控制令提前终止
-- 1 次干净运行：同样多步任务且初始 `pending=0`，working 中发送停止控制令。
-- 断言机制日志、立即采样 `pending=1/working`、中段 receive 收到控制令、实际执行步数少于总步数、最终输出 `STOPPED_BY_DIRECTIVE`、`pending` 1→0、全程 working 无 idle 兜底、清零后 `EMPTY` 且无重复 receive。
+- 1 次干净运行：同样多步任务且初始 `pending=0`，确认长轮次已实际开始（至少 1 个已完成任务步骤，同 A 的 `burst_after_turn_started` 断言）后在 working 中发送停止控制令。
+- 断言机制日志、立即采样 `pending=1/working`、中段 receive（`steps_before_first_receive > 0`）收到控制令、实际执行步数少于总步数、最终输出 `STOPPED_BY_DIRECTIVE`、`pending` 1→0、全程 working 无 idle 兜底、清零后 `EMPTY` 且无重复 receive。
 
 ### C 非 AM 会话零侵入
 - 移除 `AGENT_MANAGER_SESSION_ID` 与 `AGENT_MANAGER_CLI_CALLER_ID`，复制配置到临时 debug profile/进程环境（不打印值），设 `OPENCODE_AM_INBOX_CLI` 指向临时 fake CLI wrapper（仅被调用时写 marker），运行最小 standalone 探针（预期 `C-E2E-OK`）。
@@ -42,7 +43,7 @@
 - 绝对 Fail-Open：探针/API 超时、异常、抛错、熔断上限一律放行，不拖垮任务。
 - 禁止读取/打印/写入凭据、`opencode.json`、`auth.json`、`.env` 等隐藏配置值。
 - agy 等交互式 workspace 信任弹窗只检测不代点：严禁自动确认、发送按键/Enter/点击或绕过信任（含其他权限确认）；识别后立即 fail-fast 中止当前与后续场景，保存 pane/session 结构化证据并执行完整清理，交用户手动处理信任后重跑。
-- 自动化预信任仅限 strict_e2e 自建的隔离临时 workspace：通过临时 work_root 下 PATH wrapper 调用真实 agy 并追加 session-only `--settings`（仅含当前测试会话精确 cwd 的 `trustedWorkspaces`，按各场景 cwd 动态取值）；不得修改生产 `settings.json`/profile，不得信任父目录或无关目录；保留上述弹窗检测 fail-fast 兜底。
+- 自动化预信任仅限 strict_e2e 自建的隔离临时 workspace：通过临时 work_root 下 PATH wrapper 调用真实 agy 并追加 `--model gemini-helium-low --effort low`（调度规则要求的 AGY 被测 worker，状态栏 footer 默认 `Gemini Helium (Low)`，保留 `--footer` 显式覆盖）与 session-only `--settings`（仅含当前测试会话精确 cwd 的 `trustedWorkspaces`，按各场景 cwd 动态取值）；不得修改生产 `settings.json`/profile，不得信任父目录或无关目录；保留上述弹窗检测 fail-fast 兜底。
 
 ## 清理规范
 

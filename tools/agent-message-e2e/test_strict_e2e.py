@@ -142,7 +142,7 @@ def _adapter():
 
 def _build_a_data(adapter):
     tool_calls = [
-        _task_call(0, 1, 2000, 2100),
+        _task_call(0, 1, 400, 600),
         _receive_call(adapter, 1, 2500, 2800, "E2E-MID-1"),
         _receive_call(adapter, 2, 3300, 3600, "E2E-MID-2"),
         _receive_call(adapter, 3, 4100, 4400, "E2E-MID-3"),
@@ -203,7 +203,7 @@ def _build_a_data(adapter):
 
 def _build_b_data(adapter):
     tool_calls = [
-        _task_call(0, 1, 1500, 1600),
+        _task_call(0, 1, 500, 600),
         _task_call(1, 2, 1700, 1800),
         _receive_call(adapter, 1, 2000, 2300, "E2E-STOP"),
         _receive_call(adapter, 2, 2400, 2500, empty=True),
@@ -434,6 +434,8 @@ class EvaluatorTests(unittest.TestCase):
         self.assertEqual(report["verdict"], "PASS", msg=report["failures"])
         self.assertTrue(all(report["checks"].values()), msg=report["failed_checks"])
         self.assertEqual(report["checks_detail"]["steps_before_first_receive"], 1)
+        self.assertEqual(report["checks_detail"]["task_steps_before_burst"], 1)
+        self.assertTrue(report["checks"]["burst_after_turn_started"])
         self.assertEqual(report["checks_detail"]["pending_first_times"].keys(), {"3", "2", "1", "0"})
 
     def test_scenario_a_fails_when_all_steps_done_before_receive(self):
@@ -446,6 +448,32 @@ class EvaluatorTests(unittest.TestCase):
         report = _pass_cleanup(e2e.evaluate_busy_run(data, a))
         self.assertFalse(report["checks"]["receive_called_mid_task"])
         self.assertFalse(report["checks"]["no_idle_native_fallback"])
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_scenario_a_fails_when_burst_sent_before_turn_started(self):
+        a = _adapter()
+        data = _build_a_data(a)
+        for tc in data.transcript.tool_calls:
+            if tc.kind == "task" and tc.task_step == 1:
+                tc.created_ms = BASE + 2000
+                tc.completed_ms = BASE + 2100
+        report = _pass_cleanup(e2e.evaluate_busy_run(data, a))
+        self.assertFalse(report["checks"]["burst_after_turn_started"])
+        self.assertEqual(report["checks_detail"]["task_steps_before_burst"], 0)
+        self.assertTrue(report["checks"]["receive_called_mid_task"])
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_scenario_a_fails_when_receive_before_any_task_step(self):
+        a = _adapter()
+        data = _build_a_data(a)
+        for tc in data.transcript.tool_calls:
+            if tc.kind == "task":
+                tc.created_ms = BASE + 6000
+                tc.completed_ms = BASE + 6100
+        report = _pass_cleanup(e2e.evaluate_busy_run(data, a))
+        self.assertEqual(report["checks_detail"]["steps_before_first_receive"], 0)
+        self.assertFalse(report["checks"]["receive_called_mid_task"])
+        self.assertFalse(report["checks"]["burst_after_turn_started"])
         self.assertEqual(report["verdict"], "FAIL")
 
     def test_scenario_a_fails_on_idle_before_drain(self):
@@ -522,6 +550,18 @@ class EvaluatorTests(unittest.TestCase):
         self.assertEqual(b["verdict"], "PASS", msg=b["failures"])
         self.assertEqual(b["checks_detail"]["task_calls_count"], 2)
         self.assertTrue(b["checks"]["stopped_early"])
+        self.assertTrue(b["checks"]["burst_after_turn_started"])
+        self.assertEqual(b["checks_detail"]["task_steps_before_burst"], 1)
+        self.assertGreater(b["checks_detail"]["steps_before_first_receive"], 0)
+
+        early_stop = _build_b_data(a)
+        for tc in early_stop.transcript.tool_calls:
+            if tc.kind == "task" and tc.task_step == 1:
+                tc.created_ms = BASE + 1200
+                tc.completed_ms = BASE + 1300
+        early_report = _pass_cleanup(e2e.evaluate_busy_run(early_stop, a))
+        self.assertFalse(early_report["checks"]["burst_after_turn_started"])
+        self.assertEqual(early_report["verdict"], "FAIL")
 
         bad_data = _build_b_data(a)
         for step in range(3, 15):
@@ -728,11 +768,15 @@ class CliTests(unittest.TestCase):
         self.assertIn("idle 后原生投递兜底一律 FAIL", helptext)
         self.assertIn("trustedWorkspaces", helptext)
         self.assertIn("不写生产 settings.json", helptext)
+        self.assertIn("--model", helptext)
+        self.assertIn("gemini-helium-low", helptext.replace("-\n", "-"))
+        self.assertIn("--effort low", helptext)
+        self.assertIn("--turn-start-timeout", helptext)
 
     def test_dry_run_codex_agy_no_touch(self):
         cases = [
             ("codex-am-inbox", ["CODEX_AM_INBOX_DEBUG", "codex-am-inbox.log", "AFTER_REMIND|BEFORE_DEFER", "GPT-6-Luna low", "agent_tool=codex", "agy_workspace_trust_wrapper=disabled"]),
-            ("agy-am-inbox", ["AGY_AM_INBOX_DEBUG", "agy-am-inbox.log", "BEFORE_REMIND|BEFORE_DEFER", "Gemini Neon (High)", "agent_tool=antigravity", "agy_workspace_trust_wrapper=session-only", "trustedWorkspaces"]),
+            ("agy-am-inbox", ["AGY_AM_INBOX_DEBUG", "agy-am-inbox.log", "BEFORE_REMIND|BEFORE_DEFER", "Gemini Helium (Low)", "agent_tool=antigravity", "agy_workspace_trust_wrapper=session-only", "--model gemini-helium-low", "--effort low", "trustedWorkspaces", "turn_start_timeout=120.0s"]),
         ]
         for mechanism, expected in cases:
             with tempfile.TemporaryDirectory(prefix="strict-e2e-dry-mech-") as td:
@@ -805,8 +849,10 @@ class MechanismSelectionTests(unittest.TestCase):
         self.assertTrue(cfg.debug_log.endswith("agy-am-inbox.log"))
         self.assertEqual(cfg.expected_debug_events, ["BEFORE_REMIND|BEFORE_DEFER"])
         self.assertEqual(cfg.forbidden_debug_events, ["FAIL_OPEN_*"])
-        self.assertEqual(cfg.footer, "Gemini Neon (High)")
-        self.assertEqual(e2e.DEFAULT_AGY_FOOTER, "Gemini Neon (High)")
+        self.assertEqual(cfg.footer, "Gemini Helium (Low)")
+        self.assertEqual(e2e.DEFAULT_AGY_FOOTER, "Gemini Helium (Low)")
+        self.assertEqual(e2e.DEFAULT_AGY_MODEL, "gemini-helium-low")
+        self.assertEqual(e2e.DEFAULT_AGY_EFFORT, "low")
         adapter = e2e.load_adapter(cfg)
         self.assertIsInstance(adapter, e2e.AgyAmInboxAdapter)
         self.assertEqual(adapter.c_mode, "hook-command")
@@ -1303,7 +1349,7 @@ TRUST_PANE = (
     "> Yes, I trust this folder\n"
     "  No, exit\n\n"
     "  ↑/↓ Navigate · enter Confirm\n"
-    "auto · Gemini Neon (High)  5h 86% (1h01m)  weekly 49% (4d03h)  ctx 0%\n"
+    "auto · Gemini Helium (Low)  5h 86% (1h01m)  weekly 49% (4d03h)  ctx 0%\n"
 )
 
 
@@ -1414,6 +1460,8 @@ class AgyTrustWrapperTests(unittest.TestCase):
             info = e.prepare_agy_trust_wrapper()
             self.assertIsNotNone(info)
             self.assertEqual(info["real_agy"], os.path.abspath(real_agy))
+            self.assertEqual(info["model"], "gemini-helium-low")
+            self.assertEqual(info["effort"], "low")
             self.assertTrue(os.path.isfile(info["wrapper_path"]))
             self.assertTrue(os.access(info["wrapper_path"], os.X_OK))
             self.assertTrue(info["wrapper_path"].startswith(e.work_root + os.sep))
@@ -1487,9 +1535,10 @@ class AgyTrustWrapperTests(unittest.TestCase):
                 self.assertEqual(argv[0], os.path.abspath(real_agy))
                 self.assertEqual(argv[1 : 1 + len(orig_args)], orig_args)
                 rest = argv[1 + len(orig_args) :]
-                self.assertEqual(len(rest), 2)
-                self.assertEqual(rest[0], "--settings")
-                payload = json.loads(rest[1])
+                self.assertEqual(len(rest), 6)
+                self.assertEqual(rest[0:4], ["--model", "gemini-helium-low", "--effort", "low"])
+                self.assertEqual(rest[4], "--settings")
+                payload = json.loads(rest[5])
                 expected = os.path.realpath(ws)
                 self.assertEqual(payload, {"trustedWorkspaces": [expected]})
                 self.assertEqual(len(payload["trustedWorkspaces"]), 1)
@@ -1740,6 +1789,237 @@ class TrustPromptDetectionTests(unittest.TestCase):
             self.assertFalse(os.path.exists(debug_log))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class FakeBusyRunner(e2e.CommandRunner):
+    """Fake runner supporting busy-scenario setup, sends, status and cleanup."""
+
+    def __init__(self, pane, sid="busy0001", terminal_on_burst=True):
+        self.pane = pane
+        self.sid = sid
+        self.sessions = {}
+        self.profile_names = set()
+        self.calls = []
+        self.sends = []
+        self.terminal_on_burst = terminal_on_burst
+
+    def run(self, argv, *, cwd=None, env=None, timeout=30.0, log_argv=None):
+        argv = [str(a) for a in argv]
+        self.calls.append({"argv": argv, "cwd": cwd, "env": env})
+        base = os.path.basename(argv[0])
+        if base == "agent-manager" and len(argv) > 1:
+            cmd = argv[1]
+            if cmd == "env" and len(argv) > 2:
+                sub = argv[2]
+                if sub == "list":
+                    return _res(argv, stdout=json.dumps([{"name": n} for n in sorted(self.profile_names)]))
+                if sub == "show":
+                    return _res(argv, stdout=json.dumps({"vars": {}}))
+                if sub == "set":
+                    self.profile_names.add(argv[3])
+                    return _res(argv)
+                if sub == "rm":
+                    self.profile_names.discard(argv[3])
+                    return _res(argv)
+            if cmd == "spawn":
+                name = argv[argv.index("--name") + 1] if "--name" in argv else ""
+                directory = argv[argv.index("--directory") + 1] if "--directory" in argv else ""
+                self.sessions[self.sid] = {
+                    "id": self.sid,
+                    "name": name,
+                    "directory": directory,
+                    "status": "working",
+                    "running": True,
+                    "archived": False,
+                    "agent_session_id": "ses_busy",
+                }
+                return _res(argv, stdout=json.dumps({"id": self.sid}))
+            if cmd == "read":
+                return _res(argv, stdout=self.pane)
+            if cmd == "snapshot":
+                return _res(argv, stdout=json.dumps({"sessions": list(self.sessions.values())}))
+            if cmd == "send" and len(argv) > 3:
+                text = argv[3]
+                self.sends.append({"text": text, "t_ms": e2e.now_ms()})
+                if self.terminal_on_burst and ("E2E-MID" in text or "E2E-STOP" in text):
+                    self.sessions[self.sid]["status"] = "finished"
+                    self.sessions[self.sid]["running"] = False
+                return _res(argv, stdout=json.dumps({"ok": True}))
+            if cmd == "archive" and len(argv) > 2:
+                sid = argv[2]
+                if sid in self.sessions:
+                    self.sessions[sid]["archived"] = True
+                return _res(argv)
+            if cmd == "kill" and len(argv) > 2:
+                sid = argv[2]
+                if sid in self.sessions:
+                    self.sessions[sid]["running"] = False
+                    self.sessions[sid]["status"] = "dead"
+                return _res(argv)
+        if base == "agent-manager-cli" and len(argv) > 1 and argv[1] == "inbox-count":
+            return _res(argv, stdout=json.dumps({"write_schema_supported": True, "pending": 0}))
+        return _res(argv)
+
+
+class BurstTurnStartTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="strict-e2e-turn-start-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _cfg(self, **overrides):
+        cfg = e2e.Config(
+            scenarios=["A"],
+            mechanism="opencode-am-inbox",
+            base_profile="",
+            debug_profile="busy-prof",
+            debug_log=os.path.join(self.tmp, "debug.log"),
+            output_dir=os.path.join(self.tmp, "evidence"),
+            work_root_base=self.tmp,
+            run_id="turn1",
+            a_repeat=1,
+            footer_timeout=1.0,
+            task_start_timeout=1.0,
+            turn_start_timeout=1.0,
+            run_timeout=2.0,
+            sample_interval=0.05,
+        )
+        for key, value in overrides.items():
+            setattr(cfg, key, value)
+        return cfg.normalized()
+
+    @staticmethod
+    def _completed_task_transcript(completed_ms):
+        return e2e.ParsedTranscript(
+            session_id="ses_busy",
+            tool_calls=[
+                e2e.ToolCall(
+                    order=0,
+                    msg_index=0,
+                    created_ms=completed_ms - 50,
+                    completed_ms=completed_ms,
+                    name="shell",
+                    command=e2e.DEFAULT_TASK_COMMANDS[0],
+                    output_text="ok",
+                    kind="task",
+                    task_step=1,
+                    exit_code=0,
+                )
+            ],
+        )
+
+    def test_burst_sent_only_after_completed_task_step(self):
+        for kind, tag, expected_burst in (("A", "A1", 3), ("B", "B", 1)):
+            cfg = self._cfg(output_dir=os.path.join(self.tmp, f"evidence-{kind}"))
+            adapter = e2e.OpenCodeAmInboxAdapter(cfg)
+            runner = FakeBusyRunner(e2e.DEFAULT_FOOTER + "\n")
+            e = e2e.E2ERunner(cfg, adapter, runner)
+            e.work_root = os.path.join(self.tmp, f"work-{kind}")
+            os.makedirs(e.work_root, exist_ok=True)
+            export_calls = []
+            completed_at = []
+            completed_tx = []
+
+            def fake_export(sid, workspace):
+                export_calls.append(e2e.now_ms())
+                if len(export_calls) == 1:
+                    return e2e.ParsedTranscript(), {"transcript_source": "fake"}
+                if len(export_calls) == 2:
+                    now = e2e.now_ms()
+                    completed_at.append(now)
+                    tx = self._completed_task_transcript(now)
+                    completed_tx.append(tx)
+                    return tx, {"transcript_source": "fake"}
+                return completed_tx[-1], {"transcript_source": "fake"}
+
+            e.export_transcript = fake_export
+            report = e.run_busy_scenario(kind, tag)
+            self.assertGreaterEqual(len(export_calls), 3)
+            self.assertEqual(len(completed_at), 1)
+            burst_markers = ("E2E-MID", "E2E-STOP")
+            burst_sends = [s for s in runner.sends if any(m in s["text"] for m in burst_markers)]
+            self.assertEqual(len(burst_sends), expected_burst)
+            for s in burst_sends:
+                self.assertGreaterEqual(s["t_ms"], completed_at[0])
+            self.assertTrue(runner.sends[0]["text"].startswith("你是一个用于验证的只读测试 worker"))
+            self.assertTrue(report["checks"]["burst_after_turn_started"], msg=report["failures"])
+            self.assertEqual(report["checks_detail"]["task_steps_before_burst"], 1)
+            self.assertTrue(report["checks"]["setup_ok"])
+            self.assertEqual(report["errors"], [])
+
+    def test_wait_turn_started_retries_export_errors(self):
+        cfg = self._cfg(turn_start_timeout=2.0)
+        adapter = e2e.OpenCodeAmInboxAdapter(cfg)
+        e = e2e.E2ERunner(cfg, adapter, FakeBusyRunner(e2e.DEFAULT_FOOTER + "\n"))
+        calls = []
+
+        def fake_export(sid, workspace):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("transcript not ready yet")
+            return self._completed_task_transcript(e2e.now_ms()), {"transcript_source": "fake"}
+
+        e.export_transcript = fake_export
+        ok, steps, err = e.wait_turn_started("sid", self.tmp)
+        self.assertTrue(ok)
+        self.assertEqual(steps, 1)
+        self.assertIsNone(err)
+        self.assertEqual(len(calls), 2)
+
+    def test_turn_start_timeout_does_not_send_burst_and_aborts(self):
+        cfg = self._cfg(
+            scenarios=["A", "B"],
+            run_id="timeout1",
+            turn_start_timeout=0.2,
+        )
+        adapter = e2e.OpenCodeAmInboxAdapter(cfg)
+        runner = FakeBusyRunner(e2e.DEFAULT_FOOTER + "\n", terminal_on_burst=False)
+        e = e2e.E2ERunner(cfg, adapter, runner)
+        export_calls = []
+
+        def fake_export(sid, workspace):
+            export_calls.append(e2e.now_ms())
+            now = e2e.now_ms()
+            tx = e2e.ParsedTranscript(
+                session_id="ses_busy",
+                tool_calls=[
+                    e2e.ToolCall(
+                        order=0,
+                        msg_index=0,
+                        created_ms=now,
+                        completed_ms=None,
+                        name="shell",
+                        command=e2e.DEFAULT_TASK_COMMANDS[0],
+                        output_text="",
+                        kind="task",
+                        task_step=1,
+                    )
+                ],
+            )
+            return tx, {"transcript_source": "fake"}
+
+        e.export_transcript = fake_export
+        rc = e.run()
+        self.assertEqual(rc, 1)
+        self.assertGreater(len(export_calls), 0)
+        self.assertEqual(len(runner.sends), 1)
+        self.assertNotIn("E2E-MID", runner.sends[0]["text"])
+        self.assertNotIn("E2E-STOP", runner.sends[0]["text"])
+        a1_dir = os.path.join(self.tmp, "evidence", "A1")
+        with open(os.path.join(a1_dir, "report.json"), encoding="utf-8") as fh:
+            report = json.load(fh)
+        self.assertFalse(report["checks"]["setup_ok"])
+        self.assertTrue(any("长轮次已开始" in err for err in report["errors"]))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "evidence", "B", "report.json")))
+        with open(os.path.join(self.tmp, "evidence", "summary.json"), encoding="utf-8") as fh:
+            summary = json.load(fh)
+        self.assertEqual(summary["verdict"], "FAIL")
+        self.assertTrue(summary["aborted"])
+        self.assertEqual(summary["abort"]["after"], "A1")
+        self.assertEqual(summary["abort"]["skipped_scenarios"], ["B"])
+        self.assertTrue(summary["cleanup_ok"])
+        self.assertEqual(runner.profile_names, set())
 
 
 class FailFastTests(unittest.TestCase):
