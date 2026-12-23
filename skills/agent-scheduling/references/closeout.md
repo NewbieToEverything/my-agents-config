@@ -22,9 +22,9 @@ ROOT 终报/归档/回收 worktree 时读。
 
 ## 4. 合入与 Worktree 处置
 
-- **默认合入**：目标明确计划（功能/bug/重构等）全部子任务 `DONE`/`PASS`、无 `OPEN`、测试/门禁全绿且 ROOT 验收/只读冒烟通过后，仅 ROOT 在 `sched plan close` 前于主仓 cleanly rebase 交付分支并 fast-forward 合入 `merge_ref`（默认 `main`；`auto_push=true` 同步推送；上游 fork/PR 项目保留独立分支不入 `main`）；Worker 禁止直接合入主仓 `main`。
-- **直执行仓库复核**：若本机守护进程/生产软链直接执行目标仓库，ROOT 合入后 10 秒内必须复核服务健康状态，异常立即用 `git reset --keep` 回退并上报。
-- **未决升级**：需求歧义/架构取舍/不可自动化解的 rebase 冲突或门禁/测试失败严禁强合，须 `sched plan request-input` 登记 `OPEN` 决策或保留分支交用户裁决。
-- `sched plan close` 按门禁自动回收已合入干净 worktree/本地分支；未合入/受保护项保留并记原因至 `worktree_cleanup`，ROOT 无需手工 `git worktree remove --force`。
-- dirty/untracked 先核对已入主线或备份 patch/untracked+SHA-256 清单；独有/存疑项结构化保留（路径/分支/HEAD/dirty 摘要/原因/备份/负责人/解除条件）。
-- 合同委派 Worker 可本地提交/归档；Codex Git 元数据只读错误在沙箱外执行。Git 按 `rules/GIT_RULES.md`。
+- **默认合入**：目标明确计划全部子任务 `DONE`/`PASS`、无 `OPEN`、测试/门禁全绿且 ROOT 验收/只读冒烟通过后，仅 ROOT 在 `sched plan close` 前于主仓 cleanly rebase 交付分支并 fast-forward 合入 `merge_ref`（默认 `main`；上游 fork/PR 项目保留独立分支不入 `main`）；Worker 禁止直接合入主仓 `main`。若 `auto_push: true` 且任务未显式禁止推送时，ROOT 验收、fast-forward 合入 `main` 且健康复核后，自动执行非强制 `git push origin main`、非强制 `git branch -d` 清理已合入任务分支；推送失败/远端冲突/健康异常按既有规则停报/回退，不强推。
+- **直执行仓库复核**：若守护进程/生产软链直接执行仓库，ROOT 合入后 10 秒内复核服务健康，异常立即用 `git reset --keep` 回退并上报。
+- **未决升级**：需求歧义/架构取舍/不可化解的 rebase 冲突或门禁/测试失败禁强合，须 `sched plan request-input` 登记 `OPEN`/保留分支交用户裁决。
+- `sched plan close` 按门禁回收已合入干净 worktree/分支；未合入/受保护项保留并记原因至 `worktree_cleanup`，无需 `git worktree remove --force`。
+- dirty/untracked 核对已入主线/备份 patch/untracked+SHA-256；独有/存疑项登记保留（路径/分支/HEAD/dirty 摘要/原因/备份/负责人/解除条件）。
+- 委派 Worker 可本地提交/归档；Codex Git 元数据只读错误在沙箱外执行。Git 按 `rules/GIT_RULES.md`。
