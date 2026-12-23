@@ -27,7 +27,9 @@
 - **执行 Worker 必须入账派发**：派发执行 Worker 必须经 `sched task submit` 入账，严禁 `agent-manager spawn` 创建账本外旁路；工具未被 `sched` 支持时立即 `request-input`。
 - **执行/编码分工红线**：派给轻量执行型 Worker（如 `pi`）的部署任务须调用仓库固定脚本，禁在 `/tmp` 手写；缺执行器时先派编码 Worker 在隔离 worktree 沉淀并单测后再部署。
 - `sched task submit --plan PLAN --task TASK --tier 1 --mode writable --base SHA --write-scope src/ --body-file TASK.md`：只读用 `--mode read-only`；依赖先登记；其余参数见 `--help`。
+- **测试固化规划**：拆解任务时须为每个新任务声明 `test_policy`：`unit`/`e2e`/`both` 覆盖新增功能、修复未覆盖回归 Bug、需编写/执行新的实机/跨端/E2E 自动化验证，须建单阶段规划测试固化任务并指定策略；`existing` 仅限纯重构、日志/文案/小配置微调且既有测试完整覆盖、未编写新验证脚本；`exempt` 仅限纯只读探针（`*-PROBE`）或纯文档/规则修订；`existing`/`exempt` 必填 `test_reason`。CLI：`--test-policy`、可重复 `--test-file`、`--test-reason`。
 - `sched task accept --plan P --task T --summary '结论' --evidence PATH`；`sched task reopen --plan P --task T [--body-file TASK.md]`：验收或重入队。底座硬门禁校验证据/worktree/`write_scope`；`accept` 按方式 2 原样归档证据至 `state_dir/artifacts/<P>/<PLAN>/evidence/` 并记 SHA-256，原始产物不进项目 Git。
+- **验收测试固化门禁**：ROOT 验收与关单前须核对——执行记录/验收证据出现临时验证/实机脚本（如 `/tmp` 脚本）或新增行为却未入库登记、未登记 `test_files`，或借 `existing`/`exempt` 绕过固化，直接判定验收不通过；`existing` 须跑通既有回归并核对 `test_reason` 覆盖依据。
 - `sched task list --plan P`；`sched task cancel --plan P --task T`：先撤资格/安全中断；需求变更时旧代取消、新代派发。
 - ROOT 必须核验 `TASK_FINISHED` 的代码/实测/证据才释放依赖；禁止仅以 `plan close` 代替逐项核验；核验覆盖全计划含前代。
 - **默认收尾合入**：目标明确计划全部任务 `DONE`/`PASS`、无 `OPEN` 且测试/门禁全绿时，按 `references/closeout.md` 收尾前 cleanly rebase 并 fast-forward 合入 `merge_ref`；歧义/取舍/冲突/门禁失败禁硬合，登记 `OPEN` 或保留分支交用户裁决。

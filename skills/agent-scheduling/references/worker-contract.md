@@ -13,6 +13,7 @@
 - 只改合同写范围内文件并保留用户修改；`write_scope` 越界由底座硬门禁兜底。
 - Worker 仅在隔离 worktree 内提交/自测，严禁直接将分支合入主仓 `main`；仅 ROOT 验收与只读冒烟通过后 fast-forward 合入 `main`。
 - 证据按合同路径交付；原始产物不入项目 Git，`task accept` 自动归档至 `state_dir/artifacts/<P>/<PLAN>/evidence/` 记 SHA-256。
+- **测试固化**：凡为验证编写新测试（尤其实机/E2E 自动化脚本）须双轨固化——协议与边界逻辑沉淀为确定性离线单测，实机联调链路参数化、去硬编码、自带收尾清理后固化至仓库内专用目录（如 `tests/e2e/` 或 `tools/e2e/`，通过显式开关启用，严禁把可复用验证留在 `/tmp`），并通过 `--test-file` 登记；`existing` 任务须跑通既有回归并在 `--test-reason` 说明覆盖依据。
 - 回报变更/测试/退出码/产物/阻塞/证据；未测禁报 PASS。
 - 完工报告 worktree（dirty/untracked 原因），禁留中间产物。
 - 收件：见 `[AM Inbox]`/`[AM Inbox 暂缓]` 在安全步边界及时 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`；`BLOCKED` 先 `--recover`；消费后须在当轮最终回复单列简报，严禁静默吞件。

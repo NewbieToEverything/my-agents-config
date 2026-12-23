@@ -21,6 +21,10 @@ description: Agent Manager 多会话调度：发起/接管/验收/收尾 sched �
 - 底座硬门禁兜底：`task accept` 证据/worktree/`write_scope`、`plan close` 拦截 `OPEN` 决策、`pi`/`agy` 冷启动待命、已关单 ROOT 存活，规则不重复。
 - 子命令参数见 `sched <subcmd> --help`。
 
+## 测试固化
+
+- 新增功能、修复未覆盖回归 Bug 或需新实机/跨端/E2E 自动化验证须规划测试固化任务并声明 `test_policy`（`unit`/`e2e`/`both`）；`existing` 仅限纯重构、日志/文案/小配置微调且既有测试完整覆盖、未编写新验证脚本；`exempt` 仅限纯只读探针（`*-PROBE`）或纯文档/规则修订；`existing`/`exempt` 必填 `test_reason`；Worker 双轨固化并以 `--test-file` 登记，ROOT 验收/关单核对门禁，未入库或绕过固化判验收不通过。
+
 ## 按角色/阶段路由（按需读取）
 
 | 场景 | 读取 |

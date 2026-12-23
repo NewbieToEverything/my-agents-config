@@ -5,6 +5,7 @@ ROOT 终报/归档/回收 worktree 时读。
 ## 1. 计划关闭
 
 - `sched plan close --plan P` 唯一收尾门：最新任务 `DONE`/`CANCELLED`、前代 `SUPERSEDED`；先处置全树再清 Worker，失败禁标 `CLOSED`；`OPEN` 决策/证据/worktree 由底座门禁校验。
+- **测试固化门禁**：关单前核对——执行记录/验收证据出现临时验证/实机脚本（如 `/tmp` 脚本）未入库登记、新增行为未登记 `test_files`，或借 `existing`/`exempt` 绕过固化，直接判验收不通过；`existing` 核对既有回归跑通与 `test_reason` 覆盖依据。
 - 已 CLOSED 计划回报结项的非受保护临时 ROOT：收到回报后直接确认其已归档停止（仍存活则按规归档停止），不得以“不打扰”为由搁置。
 - ROOT 终报前须 `Archive → 验 archived=true → Kill → 验 running=false` 清全代 Worker 或列阻塞/交接清单；嵌套终端先 `close`（杀 pane/删行不 archive，验无残留）再清子归档父。
 - 归档/Kill ROOT 前必 `sched session check-root`；`ACTIVE` 禁直接归档/Kill，先催收/显式异常接管（inventory/清子/worktree/终父）。
