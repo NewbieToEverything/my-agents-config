@@ -15,4 +15,4 @@
 - 证据按合同路径交付；原始产物不入项目 Git，`task accept` 自动归档至 `state_dir/artifacts/<P>/<PLAN>/evidence/` 记 SHA-256。
 - 回报变更/测试/退出码/产物/阻塞/证据；未测禁报 PASS。
 - 完工报告 worktree（dirty/untracked 原因），禁留中间产物。
-- 收件：见 `[AM Inbox]`/`[AM Inbox 暂缓]` 在安全步边界及时 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`；`BLOCKED` 先 `--recover`。
+- 收件：见 `[AM Inbox]`/`[AM Inbox 暂缓]` 在安全步边界及时 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`；`BLOCKED` 先 `--recover`；消费后须在当轮最终回复单列简报，严禁静默吞件。
