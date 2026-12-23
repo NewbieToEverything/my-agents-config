@@ -1,21 +1,23 @@
 # agent-message-e2e
 
-`agent-message-e2e` 是用于严格隔离验证 Agent 消息/收件/提醒/推送机制的端到端测试工具，默认适配 OpenCode + Agent Manager + `opencode-am-inbox`，解决单测或 idle 后原生投递兜底误判 PASS 的问题。
+`agent-message-e2e` 是用于严格隔离验证 Agent 消息/收件/提醒/推送机制的端到端测试工具，默认适配 OpenCode + Agent Manager + `opencode-am-inbox`，内置适配 Codex（`codex-am-inbox`）与 agy（`agy-am-inbox`），解决单测或 idle 后原生投递兜底误判 PASS 的问题。
 
 ## 快速开始
 
-要求 Python 3（仅标准库，无第三方依赖）与已配置好的本机 `agent-manager` / `agent-manager-cli` / `opencode`。先做不触碰真实会话的自检与计划检查：
+要求 Python 3（仅标准库，无第三方依赖）与已配置好的本机 `agent-manager` / `agent-manager-cli` / `opencode`；Codex/agy 真实 A/B 场景另需对应 CLI 与已安装 hook/plugin。先做不触碰真实会话的自检与计划检查：
 
 ```bash
 cd ~/projects/my-agents-config/tools/agent-message-e2e
 python3 -m py_compile strict_e2e.py test_strict_e2e.py
 python3 strict_e2e.py --help
 python3 strict_e2e.py --dry-run
+python3 strict_e2e.py --mechanism codex-am-inbox --dry-run
+python3 strict_e2e.py --mechanism agy-am-inbox --dry-run
 python3 test_strict_e2e.py
 python3 strict_e2e.py --self-test
 ```
 
-获得授权后执行真实严格 E2E（会创建临时 debug profile、隔离临时目录与受管 OpenCode 会话，并自动清理）：
+获得授权后执行真实严格 E2E（会创建临时 debug profile、隔离临时目录与受管会话，并自动清理）。OpenCode 默认用法：
 
 ```bash
 python3 strict_e2e.py --scenario A --scenario B --scenario C \
@@ -23,46 +25,79 @@ python3 strict_e2e.py --scenario A --scenario B --scenario C \
   --output-dir /tmp/opencode/agent-message-e2e-evidence
 ```
 
+Codex / agy 用法（显式参数优先；`--agent-tool codex|agy` 也可自动选择对应机制，`agy` 启动 `--tool` 规范化为 `antigravity`）：
+
+```bash
+# Codex：真实 A/B 仅在额度与授权允许时执行；场景 C 直接调用已安装 hook 模拟非 AM 输入，不启动 Codex 会话
+python3 strict_e2e.py --mechanism codex-am-inbox \
+  --scenario A --scenario B --scenario C --a-repeat 3 --task-steps 14 \
+  --output-dir /tmp/opencode/agent-message-e2e-codex
+
+# agy：真实 A/B 需对应会话与已安装 agy-am-inbox 插件；场景 C 同样不启动 agy 会话
+python3 strict_e2e.py --mechanism agy-am-inbox \
+  --scenario A --scenario B --scenario C --a-repeat 3 --task-steps 14 \
+  --output-dir /tmp/opencode/agent-message-e2e-agy
+```
+
 核心验收判据（工具断言、证据与结论均强制写入）：**长轮次 working 期间发送多条消息，必须在当前轮次结束（idle/finished）之前由 agent 主动通过 receive 收取并清空；即使轮次结束后最终收到了消息，只要未在轮次结束前收取，一律判 FAIL，严禁依赖 agent-manager 的轮次后原生投递兜底。**
 
 ## 配置
 
-全部通过 CLI 参数配置，无配置文件；证据/日志中不写入凭据、`opencode.json`、`auth.json`、`.env` 等隐藏配置值。`--base-profile` 的变量只在进程内程序化读取用于复制，不打印。
+全部通过 CLI 参数配置，无配置文件；证据/日志中不写入凭据、`opencode.json`、`auth.json`、`.env` 等隐藏配置值。`--base-profile` 的变量只在进程内程序化读取用于复制，不打印。机制相关参数未显式传入时按 `--mechanism`（或 `--agent-tool` 自动选择）取默认值，显式参数始终覆盖默认值：
+
+| 参数 | `opencode-am-inbox`（默认） | `codex-am-inbox` | `agy-am-inbox` |
+|---|---|---|---|
+| `--agent-tool` | `opencode` | `codex` | `antigravity`（`agy` 别名自动规范化） |
+| `--base-profile` | `ds-auto-go` | 空（不复制 base env profile，仅建 debug env 临时 profile） | 同左 |
+| `--debug-env` | `OPENCODE_AM_INBOX_DEBUG` | `CODEX_AM_INBOX_DEBUG` | `AGY_AM_INBOX_DEBUG` |
+| `--debug-log` | `~/.local/state/agent-scheduler/opencode-am-inbox.log` | `~/.local/state/agent-scheduler/codex-am-inbox.log` | `~/.local/state/agent-scheduler/agy-am-inbox.log` |
+| `--expected-debug-events` | `AFTER_APPEND,STEER_SENT` | `AFTER_REMIND\|BEFORE_DEFER` | `BEFORE_REMIND\|BEFORE_DEFER` |
+| `--forbidden-debug-events` | `STEER_ERR` | `FAIL_OPEN_*` | `FAIL_OPEN_*` |
+| `--empty-debug-event` | `EMPTY` | `EMPTY` | `EMPTY` |
+| `--footer` | `Build · DeepSeek V4.1 Flash 1214 OpenCode Go · max` | `GPT-6-Luna low` | `Gemini Helium (Low)` |
+| 场景 C 校验方式 | `opencode run --standalone` 探针 + OpenCode 插件日志 | hook 配置/脚本校验 + 直接非 AM hook 探针（不启动 Codex 会话） | plugin hooks 校验 + 直接非 AM hook 探针（不启动 agy 会话） |
+| transcript 来源 | `opencode session export <agent_session_id>` | `$CODEX_HOME`/`~/.codex` rollout `rollout-*.jsonl`（回退 `thread_history_1.sqlite`） | `~/.gemini/antigravity-cli/brain/<agent_session_id>/.system_generated/logs/transcript_full.jsonl` |
+
+事件表达式规则：逗号分隔项之间为 AND；单项内 `|` 表示任一（例如 Codex 的 `AFTER_REMIND|BEFORE_DEFER` 表示需命中真实注入或 defer 事件之一）；尾部 `*` 为前缀通配（`FAIL_OPEN_*` 覆盖超时/非零退出/非法 JSON 等 fail-open 事件）。不得用不存在的日志或伪造事件替代。
 
 | 参数 | 类型 | 默认值 | 含义 |
 |---|---|---|---|
 | `--scenario` | 可重复枚举 `A/B/C` | `A,B,C` | 执行场景；场景 A 必须连续 3 次独立 PASS |
-| `--mechanism` | 字符串 | `opencode-am-inbox` | 机制名（记录/适配器标识） |
-| `--base-profile` | 字符串 | `ds-auto-go` | 复制配置的 Agent Manager base profile |
+| `--mechanism` | 字符串 | 按 `--agent-tool` 自动选择，默认 `opencode-am-inbox` | 机制名：`opencode-am-inbox` / `codex-am-inbox` / `agy-am-inbox` |
+| `--base-profile` | 字符串 | 见机制默认值表 | 复制配置的 Agent Manager base profile；空字符串表示不使用 |
 | `--debug-profile` | 字符串 | 自动生成 `agent-msg-e2e-<run_id>` | 临时 debug profile 名；已存在时拒绝覆盖 |
-| `--debug-env` | 字符串 | `OPENCODE_AM_INBOX_DEBUG` | 追加到临时 profile 的 debug 环境变量名 |
+| `--debug-env` | 字符串 | 见机制默认值表 | 追加到临时 profile 的 debug 环境变量名 |
 | `--debug-env-value` | 字符串 | `1` | debug 环境变量值 |
-| `--debug-log` | 路径 | `~/.local/state/agent-scheduler/opencode-am-inbox.log` | 机制 debug 日志路径（按运行记录偏移切片） |
-| `--expected-debug-events` | 逗号分隔字符串 | `AFTER_APPEND,STEER_SENT` | 每次运行必须出现的 debug 事件码 |
-| `--forbidden-debug-events` | 逗号分隔字符串 | `STEER_ERR` | 禁止出现的 debug 事件码 |
+| `--debug-log` | 路径 | 见机制默认值表 | 机制 debug 日志路径（按运行记录偏移切片） |
+| `--expected-debug-events` | 逗号分隔表达式 | 见机制默认值表 | 每次运行必须出现的 debug 事件/等效证据（支持 `\|` 任一与 `*` 前缀） |
+| `--forbidden-debug-events` | 逗号分隔表达式 | 见机制默认值表 | 禁止出现的 debug 事件（支持 `*` 前缀） |
 | `--empty-debug-event` | 字符串 | `EMPTY` | 队列清零后的 debug 事件码 |
 | `--receive-regex` | 正则或空 | 空（使用内置 receive 识别） | 可选的 receive 命令识别正则 |
 | `--task-steps` | 整数 | `14` | 只读任务步数，严格规则要求 12–18 |
 | `--done-marker` | 字符串 | `E2E-A-DONE` | 场景 A 最终完成标记 |
 | `--stop-marker` | 字符串 | `STOPPED_BY_DIRECTIVE` | 场景 B 提前终止输出标记 |
 | `--a-repeat` | 整数 | `3` | 场景 A 复跑次数，严格规则要求 >=3 |
-| `--footer` | 字符串 | `Build · DeepSeek V4.1 Flash 1214 OpenCode Go · max` | 启动后等待的精确 footer |
+| `--footer` | 字符串 | 见机制默认值表 | 启动后等待的精确 footer（模型不同时显式覆盖） |
 | `--output-dir` | 路径 | `/tmp/opencode/agent-message-e2e-evidence-<run_id>` | 证据输出目录 |
 | `--work-root-base` | 路径 | `/tmp/opencode` | 隔离临时目录/工作区父目录 |
 | `--footer-timeout` | 秒（浮点） | `90` | 等待 footer 上限 |
 | `--task-start-timeout` | 秒（浮点） | `60` | 等待任务进入 `working` 且任务自身 `pending=0` 上限 |
-| `--run-timeout` | 秒（浮点） | `240` | 单次场景等待 `finished` 上限 |
+| `--run-timeout` | 秒（浮点） | `240` | 单次场景等待终态（OpenCode/Codex `finished`，agy `finished/idle`）上限 |
 | `--probe-timeout` | 秒（浮点） | `5` | 单次 snapshot / inbox-count / metadata 命令上限 |
 | `--send-timeout` | 秒（浮点） | `30` | 单次 `agent-manager send` 上限 |
 | `--export-timeout` | 秒（浮点） | `30` | transcript export/list 上限 |
-| `--c-timeout` | 秒（浮点） | `120` | 场景 C standalone 探针上限 |
+| `--c-timeout` | 秒（浮点） | `120` | 场景 C 探针上限 |
 | `--sample-interval` | 秒（浮点） | `0.25` | snapshot + inbox-count 高频采样间隔（>=0.05） |
 | `--cleanup-timeout` | 秒（浮点） | `20` | Archive/Kill/env 清理命令上限 |
-| `--agent-tool` | 字符串 | `opencode` | `agent-manager spawn --tool` |
+| `--agent-tool` | 字符串 | 见机制默认值表 | `agent-manager spawn --tool`；`codex`/`agy` 可自动选择机制 |
 | `--group` | 字符串 | `agent-scheduler` | `agent-manager spawn --group` |
 | `--from-name` | 字符串或空 | 空 | 可选传给 `agent-manager send --from` |
-| `--plugin-id` | 字符串 | `opencode-am-inbox` | 场景 C 校验 OpenCode 日志插件加载的标识 |
-| `--plugin-log` | 路径 | `~/.local/share/opencode/log/opencode.log` | 场景 C 校验插件加载日志路径 |
+| `--plugin-id` | 字符串 | 见机制默认值表 | OpenCode 场景 C 校验插件加载日志的标识 |
+| `--plugin-log` | 路径 | `~/.local/share/opencode/log/opencode.log` | OpenCode 场景 C 校验插件加载日志路径 |
+| `--codex-home` | 路径 | `$CODEX_HOME` 或 `~/.codex` | Codex hooks/rollout/thread_history 数据根 |
+| `--agy-root` | 路径 | `~/.gemini/antigravity-cli` | agy 运行数据根（brain transcript） |
+| `--hook-script` | 路径或空 | 空（从 hooks 配置发现） | 显式 hook 脚本路径（codex/agy 场景 C） |
+| `--hook-config` | 路径或空 | 空（按机制默认路径） | 显式 `hooks.json` 路径（codex 默认 `$CODEX_HOME/hooks.json`，agy 默认 `~/.gemini/config/plugins/agy-am-inbox/hooks.json`） |
 | `--opencode-bin` | 可执行名/路径 | `opencode` | OpenCode CLI |
 | `--agent-manager-bin` | 可执行名/路径 | `agent-manager` | Agent Manager CLI |
 | `--agent-manager-cli-bin` | 可执行名/路径 | `agent-manager-cli` | 用于 `inbox-count` 的 CLI |
@@ -74,15 +109,16 @@ python3 strict_e2e.py --scenario A --scenario B --scenario C \
 
 ### 场景流程与硬断言
 
-- **场景 A**：连续 `--a-repeat`（默认 3）次独立临时目录/会话；12–18 步只读任务确认 `working` 且任务投递自身 `pending=0` 后一次连发 3 条 `E2E-MID-1/2/3`；硬断言 `AFTER_APPEND`/`STEER_SENT`（记录 `BEFORE_DEFER`、禁止 `STEER_ERR`）、立即采样 `pending=3/working`、任务中段 receive（记录已执行步数/总步数）、发送至清空持续 `working` 无 idle/finished 兜底、`pending` 3→2→1→0 由 receive 完成、清零后继续剩余步骤并输出 `E2E-A-DONE` 且确认 3 条、清零后日志 `EMPTY` 且无多余提醒或重复 receive（允许至多一次确认 `EMPTY` 的 receive）。
-- **场景 B**：同流程发送 1 条停止控制令；硬断言日志、立即采样 `pending=1/working`、中段 receive 收到 `E2E-STOP`、实际步数少于总步数、输出 `STOPPED_BY_DIRECTIVE`、`pending` 1→0、无 idle 兜底、清零后 `EMPTY` 且无重复 receive。
-- **场景 C**：移除 `AGENT_MANAGER_SESSION_ID`、`AGENT_MANAGER_CLI_CALLER_ID`，复制 base profile 变量到进程环境，设 `OPENCODE_AM_INBOX_CLI` 指向临时 fake CLI wrapper，运行 `opencode run --standalone --format default <最小提示>`；硬断言退出码 0、输出 `C-E2E-OK`、OpenCode 日志出现插件加载行、无插件错误、fake CLI marker 未创建（零 `inbox-count` 调用）、debug 日志无新增、无残留 standalone 进程。
+- **场景 A**：连续 `--a-repeat`（默认 3）次独立临时目录/会话；12–18 步只读任务确认 `working` 且任务投递自身 `pending=0` 后一次连发 3 条 `E2E-MID-1/2/3`；硬断言机制日志含注入/steer/defer 等效事件（OpenCode：`AFTER_APPEND`/`STEER_SENT`，禁止 `STEER_ERR`；Codex：`AFTER_REMIND|BEFORE_DEFER`，禁止 `FAIL_OPEN_*`；agy：`BEFORE_REMIND|BEFORE_DEFER`，禁止 `FAIL_OPEN_*`）、立即采样 `pending=3/working`、任务中段 receive（记录已执行步数/总步数）、发送至清空持续 `working` 无 idle/finished 兜底、`pending` 3→2→1→0 由 receive 完成、清零后继续剩余步骤并输出 `E2E-A-DONE` 且确认 3 条、清零后日志 `EMPTY` 且无多余提醒或重复 receive（允许至多一次确认 `EMPTY` 的 receive）。
+- **场景 B**：同流程发送 1 条停止控制令；硬断言机制日志等效事件、立即采样 `pending=1/working`、中段 receive 收到 `E2E-STOP`、实际步数少于总步数、输出 `STOPPED_BY_DIRECTIVE`、`pending` 1→0、无 idle 兜底、清零后 `EMPTY` 且无重复 receive。
+- **场景 C（OpenCode）**：移除 `AGENT_MANAGER_SESSION_ID`、`AGENT_MANAGER_CLI_CALLER_ID`，复制 base profile 变量到进程环境，设 `OPENCODE_AM_INBOX_CLI` 指向临时 fake CLI wrapper，运行 `opencode run --standalone --format default <最小提示>`；硬断言退出码 0、输出 `C-E2E-OK`、OpenCode 日志出现插件加载行、无插件错误、fake CLI marker 未创建（零 `inbox-count` 调用）、debug 日志无新增、无残留 standalone 进程。
+- **场景 C（Codex/agy，hook-command）**：不启动真实 Codex/agy 会话；移除 `AGENT_MANAGER_SESSION_ID`、`AGENT_MANAGER_CLI_CALLER_ID`、`AM_SESSION_ID`，设对应 fake CLI 环境变量，校验已安装 hooks/plugin 配置与脚本存在，并按机制输入事件（Codex：`PreToolUse`/`PostToolUse`；agy：`PreInvocation`/`PreToolUse`）直接调用 hook 脚本模拟非 AM 调用；硬断言退出码 0、stdout 为空（零注入/零输出）、无错误、fake CLI marker 未创建、debug 日志无新增、无残留进程。
 - **自动清理**：每个测试会话严格 `archive` → snapshot 回读 `archived=true` → `kill` → snapshot 回读 `running=false`；删除临时 debug profile 并 `env list` 回读确认；仅删除运行前不存在的自建 debug 日志；清理隔离临时目录及归属该目录的残留进程。任何失败都会记录证据并以非零码退出，逐次结果互不覆盖。
-- **证据输出**：`--output-dir` 下生成 `report.md`、`summary.json` 与每个场景目录 `A1/A2/A3/B/C` 的 `report.json`、`debug.log`、`debug_events.json`、`inbox_samples.json`、`transcript_summary.json`（仅保留脱敏后的必要字段，不保存完整原始 transcript）。
+- **证据输出**：`--output-dir` 下生成 `report.md`、`summary.json` 与每个场景目录 `A1/A2/A3/B/C` 的 `report.json`、`debug.log`、`debug_events.json`、`inbox_samples.json`、`transcript_summary.json`（仅保留脱敏后的必要字段，不保存完整原始 transcript；`metadata.transcript_source` 记录来源：`opencode_session_export` / `codex_rollout` / `codex_thread_history` / `agy_transcript_full_jsonl`）。
 
 ### 适配其他机制（API）
 
-自定义适配器需继承 `strict_e2e.Adapter`，并由 `--adapter-path` 指定的 Python 文件暴露 `get_adapter(config)`（或直接暴露 `Adapter` 类）：
+内置适配器：`OpenCodeAmInboxAdapter`（默认）、`CodexAmInboxAdapter`、`AgyAmInboxAdapter`。自定义适配器需继承 `strict_e2e.Adapter`，并由 `--adapter-path` 指定的 Python 文件暴露 `get_adapter(config)`（或直接暴露 `Adapter` 类）：
 
 ```python
 from strict_e2e import Adapter
@@ -93,6 +129,9 @@ class MyAdapter(Adapter):
     def parse_receive_result(self, output_text): ...  # 返回 {claimed, empty, body, id, ...}
     def is_receive_call(self, tool_name, args=None, command=None): ...
     def normalize_transcript(self, export_data): ...  # 返回 ParsedTranscript
+    def export_transcript(self, runner, sid, workspace): ...  # 可选：机制特有 transcript 读取
+    def is_terminal_status(self, status): ...     # 可选：机制终态（agy 含 idle）
+    def build_c_hook_probes(self, cfg, cwork, fake_cli): ...  # 可选：c_mode="hook-command" 的场景 C
     def build_task_prompt(self, steps, done_marker): ...
     def build_mid_message(self, index): ...
     def build_stop_message(self): ...
@@ -102,4 +141,4 @@ def get_adapter(config):
     return MyAdapter(config)
 ```
 
-`config` 为工具解析后的配置对象（`task_steps`、`receive_regex`、`expected_debug_events` 等），`Adapter.apply_config` 会校验 `task_steps` 在 12–18 并保存配置。工具级参数（机制名、base profile、debug env/日志、预期事件、receive 正则、任务步数/标记、A 复跑次数、场景、输出目录）对所有适配器生效；仅需替换消息机制特有解析/识别方法时继承默认适配器并覆盖对应方法即可。
+`config` 为工具解析后的配置对象（`task_steps`、`receive_regex`、`expected_debug_events` 等），`Adapter.apply_config` 会校验 `task_steps` 在 12–18 并保存配置。工具级参数（机制名、base profile、debug env/日志、预期事件、receive 正则、任务步数/标记、A 复跑次数、场景、输出目录）对所有适配器生效；仅需替换消息机制特有解析/识别方法时继承默认适配器并覆盖对应方法即可。Codex/agy 适配器分别按各自 hook 协议识别 shell 工具与 `CommandLine` 参数、解析 `inbox-count`/`receive` JSON，并从对应 CLI 的原始 transcript 提取步骤、receive 与最终回复证据。

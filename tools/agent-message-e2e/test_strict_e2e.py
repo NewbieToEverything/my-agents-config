@@ -8,7 +8,9 @@ import copy
 import io
 import json
 import os
+import shlex
 import shutil
+import sys
 import tempfile
 import unittest
 
@@ -670,7 +672,544 @@ class CliTests(unittest.TestCase):
         helptext = parser.format_help()
         self.assertIn("--dry-run", helptext)
         self.assertIn("--adapter-path", helptext)
+        self.assertIn("codex-am-inbox", helptext)
+        self.assertIn("agy-am-inbox", helptext)
         self.assertIn("idle 后原生投递兜底一律 FAIL", helptext)
+
+    def test_dry_run_codex_agy_no_touch(self):
+        cases = [
+            ("codex-am-inbox", ["CODEX_AM_INBOX_DEBUG", "codex-am-inbox.log", "AFTER_REMIND|BEFORE_DEFER", "GPT-6-Luna low", "agent_tool=codex"]),
+            ("agy-am-inbox", ["AGY_AM_INBOX_DEBUG", "agy-am-inbox.log", "BEFORE_REMIND|BEFORE_DEFER", "Gemini Helium (Low)", "agent_tool=antigravity"]),
+        ]
+        for mechanism, expected in cases:
+            with tempfile.TemporaryDirectory(prefix="strict-e2e-dry-mech-") as td:
+                out = os.path.join(td, "evidence-should-not-exist")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = e2e.main(["--mechanism", mechanism, "--dry-run", "--output-dir", out, "--a-repeat", "3"])
+                self.assertEqual(rc, 0, msg=mechanism)
+                self.assertFalse(os.path.exists(out))
+                text = buf.getvalue()
+                self.assertIn(e2e.CORE_ACCEPTANCE, text)
+                self.assertIn("未调用任何外部命令", text)
+                self.assertIn("hook-command", text)
+                for needle in expected:
+                    self.assertIn(needle, text, msg=f"{mechanism}: {needle}")
+        with tempfile.TemporaryDirectory(prefix="strict-e2e-dry-tool-") as td:
+            out = os.path.join(td, "evidence-should-not-exist")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = e2e.main(["--agent-tool", "codex", "--dry-run", "--output-dir", out])
+            self.assertEqual(rc, 0)
+            self.assertIn("mechanism=codex-am-inbox", buf.getvalue())
+
+
+def _parse_cfg(argv):
+    parser = e2e.build_arg_parser()
+    args = parser.parse_args(list(argv))
+    return e2e.config_from_args(args)
+
+
+class MechanismSelectionTests(unittest.TestCase):
+    def test_default_is_opencode_unchanged(self):
+        cfg = _parse_cfg(["--a-repeat", "3"])
+        self.assertEqual(cfg.mechanism, "opencode-am-inbox")
+        self.assertEqual(cfg.agent_tool, "opencode")
+        self.assertEqual(cfg.base_profile, "ds-auto-go")
+        self.assertEqual(cfg.debug_env, "OPENCODE_AM_INBOX_DEBUG")
+        self.assertTrue(cfg.debug_log.endswith("opencode-am-inbox.log"))
+        self.assertEqual(cfg.expected_debug_events, ["AFTER_APPEND", "STEER_SENT"])
+        self.assertEqual(cfg.forbidden_debug_events, ["STEER_ERR"])
+        self.assertEqual(cfg.empty_debug_event, "EMPTY")
+        self.assertEqual(cfg.footer, e2e.DEFAULT_FOOTER)
+        self.assertEqual(cfg.plugin_id, "opencode-am-inbox")
+        adapter = e2e.load_adapter(cfg)
+        self.assertIsInstance(adapter, e2e.OpenCodeAmInboxAdapter)
+        self.assertEqual(adapter.c_mode, "opencode-standalone")
+
+    def test_codex_defaults_and_adapter(self):
+        cfg = _parse_cfg(["--mechanism", "codex-am-inbox", "--a-repeat", "3"])
+        self.assertEqual(cfg.mechanism, "codex-am-inbox")
+        self.assertEqual(cfg.agent_tool, "codex")
+        self.assertEqual(cfg.base_profile, "")
+        self.assertEqual(cfg.debug_env, "CODEX_AM_INBOX_DEBUG")
+        self.assertTrue(cfg.debug_log.endswith("codex-am-inbox.log"))
+        self.assertEqual(cfg.expected_debug_events, ["AFTER_REMIND|BEFORE_DEFER"])
+        self.assertEqual(cfg.forbidden_debug_events, ["FAIL_OPEN_*"])
+        self.assertEqual(cfg.empty_debug_event, "EMPTY")
+        self.assertEqual(cfg.footer, "GPT-6-Luna low")
+        adapter = e2e.load_adapter(cfg)
+        self.assertIsInstance(adapter, e2e.CodexAmInboxAdapter)
+        self.assertEqual(adapter.c_mode, "hook-command")
+        self.assertEqual(adapter.terminal_statuses, ("finished", "dead"))
+
+    def test_agy_defaults_and_adapter(self):
+        cfg = _parse_cfg(["--mechanism", "agy-am-inbox", "--a-repeat", "3"])
+        self.assertEqual(cfg.mechanism, "agy-am-inbox")
+        self.assertEqual(cfg.agent_tool, "antigravity")
+        self.assertEqual(cfg.base_profile, "")
+        self.assertEqual(cfg.debug_env, "AGY_AM_INBOX_DEBUG")
+        self.assertTrue(cfg.debug_log.endswith("agy-am-inbox.log"))
+        self.assertEqual(cfg.expected_debug_events, ["BEFORE_REMIND|BEFORE_DEFER"])
+        self.assertEqual(cfg.forbidden_debug_events, ["FAIL_OPEN_*"])
+        self.assertEqual(cfg.footer, "Gemini Helium (Low)")
+        adapter = e2e.load_adapter(cfg)
+        self.assertIsInstance(adapter, e2e.AgyAmInboxAdapter)
+        self.assertEqual(adapter.c_mode, "hook-command")
+        self.assertTrue(adapter.is_terminal_status("idle"))
+        self.assertTrue(adapter.is_terminal_status("finished"))
+
+    def test_agent_tool_autoselect_and_explicit_overrides(self):
+        cfg = _parse_cfg(["--agent-tool", "codex", "--a-repeat", "3"])
+        self.assertEqual(cfg.mechanism, "codex-am-inbox")
+        self.assertEqual(cfg.agent_tool, "codex")
+        self.assertIsInstance(e2e.load_adapter(cfg), e2e.CodexAmInboxAdapter)
+
+        cfg = _parse_cfg(["--agent-tool", "agy", "--a-repeat", "3"])
+        self.assertEqual(cfg.mechanism, "agy-am-inbox")
+        self.assertEqual(cfg.agent_tool, "antigravity")
+        self.assertIsInstance(e2e.load_adapter(cfg), e2e.AgyAmInboxAdapter)
+
+        cfg = _parse_cfg(["--agent-tool", "codex", "--mechanism", "agy-am-inbox", "--a-repeat", "3"])
+        self.assertEqual(cfg.mechanism, "agy-am-inbox")
+        self.assertEqual(cfg.agent_tool, "codex")
+        self.assertIsInstance(e2e.load_adapter(cfg), e2e.AgyAmInboxAdapter)
+
+        cfg = _parse_cfg([
+            "--mechanism", "codex-am-inbox",
+            "--agent-tool", "shell",
+            "--base-profile", "custom-base",
+            "--debug-env", "MY_DEBUG",
+            "--debug-env-value", "7",
+            "--debug-log", "/tmp/opencode/custom-debug.log",
+            "--expected-debug-events", "X,Y|Z",
+            "--forbidden-debug-events", "BAD_*",
+            "--empty-debug-event", "CLEAR",
+            "--footer", "Custom Footer",
+            "--plugin-id", "custom-id",
+            "--plugin-log", "/tmp/opencode/custom-plugin.log",
+            "--a-repeat", "3",
+        ])
+        self.assertEqual(cfg.agent_tool, "shell")
+        self.assertEqual(cfg.base_profile, "custom-base")
+        self.assertEqual(cfg.debug_env, "MY_DEBUG")
+        self.assertEqual(cfg.debug_env_value, "7")
+        self.assertEqual(cfg.debug_log, "/tmp/opencode/custom-debug.log")
+        self.assertEqual(cfg.expected_debug_events, ["X", "Y|Z"])
+        self.assertEqual(cfg.forbidden_debug_events, ["BAD_*"])
+        self.assertEqual(cfg.empty_debug_event, "CLEAR")
+        self.assertEqual(cfg.footer, "Custom Footer")
+        self.assertEqual(cfg.plugin_id, "custom-id")
+        self.assertEqual(cfg.plugin_log, "/tmp/opencode/custom-plugin.log")
+
+    def test_agy_alias_explicit_agent_tool_normalized(self):
+        cfg = _parse_cfg(["--mechanism", "agy-am-inbox", "--agent-tool", "agy", "--a-repeat", "3"])
+        self.assertEqual(cfg.agent_tool, "antigravity")
+
+
+class CodexAgyAdapterTests(unittest.TestCase):
+    def _codex(self):
+        cfg = _parse_cfg(["--mechanism", "codex-am-inbox", "--a-repeat", "3"])
+        return e2e.CodexAmInboxAdapter(cfg)
+
+    def _agy(self):
+        cfg = _parse_cfg(["--mechanism", "agy-am-inbox", "--a-repeat", "3"])
+        return e2e.AgyAmInboxAdapter(cfg)
+
+    def test_debug_line_parsing_both_mechanisms(self):
+        for adapter, code in (
+            (self._codex(), "AFTER_REMIND"),
+            (self._codex(), "BEFORE_DEFER"),
+            (self._agy(), "BEFORE_REMIND"),
+            (self._agy(), "STOP_CONTINUE"),
+            (self._codex(), "FAIL_OPEN_TIMEOUT"),
+            (self._agy(), "FAIL_OPEN_NONZERO_EXIT"),
+        ):
+            ev = adapter.parse_debug_line(f"2026-12-19T01:48:33.474Z {code} pending=3 headKey=8808")
+            self.assertIsNotNone(ev)
+            self.assertEqual(ev.code, code)
+            self.assertEqual(ev.pending, 3)
+            self.assertEqual(ev.head_key, "8808")
+        ev = self._agy().parse_debug_line("2026-12-19T01:48:33.474Z EMPTY pending=0 headKey=-")
+        self.assertEqual(ev.code, "EMPTY")
+        self.assertEqual(ev.pending, 0)
+        self.assertIsNone(ev.head_key)
+
+    def test_receive_detection_codex_agy(self):
+        codex = self._codex()
+        self.assertTrue(codex.is_receive_call("shell", {"command": 'agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json'}))
+        self.assertTrue(codex.is_receive_call("Bash", {"command": "bash -c 'agent-manager-cli receive \"$AGENT_MANAGER_SESSION_ID\" --json'"}))
+        self.assertTrue(codex.is_receive_call("exec_command", {"command": "/opt/bin/agent-manager-cli receive sid --recover --json"}))
+        self.assertFalse(codex.is_receive_call("shell", {"command": 'agent-manager-cli inbox-count "$AGENT_MANAGER_SESSION_ID" --head --json'}))
+        self.assertFalse(codex.is_receive_call("read", {"command": "agent-manager-cli receive sid"}))
+
+        agy = self._agy()
+        self.assertTrue(agy.is_receive_call("run_command", {"CommandLine": 'agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json'}))
+        self.assertTrue(agy.is_receive_call("shell", {"command": "env FOO=1 agent-manager-cli receive sid"}))
+        self.assertFalse(agy.is_receive_call("run_command", {"CommandLine": "agent-manager-cli inbox-count sid --head --json"}))
+        self.assertFalse(agy.is_receive_call("view_file", {"CommandLine": "agent-manager-cli receive sid"}))
+
+    def test_event_expression_matching(self):
+        self.assertTrue(e2e._event_expr_matches("AFTER_REMIND|BEFORE_DEFER", ["AFTER_REMIND"]))
+        self.assertTrue(e2e._event_expr_matches("AFTER_REMIND|BEFORE_DEFER", ["BEFORE_DEFER"]))
+        self.assertFalse(e2e._event_expr_matches("AFTER_REMIND|BEFORE_DEFER", ["EMPTY"]))
+        self.assertTrue(e2e._event_expr_matches("FAIL_OPEN_*", ["FAIL_OPEN_TIMEOUT"]))
+        self.assertFalse(e2e._event_expr_matches("STEER_ERR", ["STEER_ERR_X"]))
+        self.assertTrue(e2e._event_expr_matches("STEER_ERR", ["STEER_ERR"]))
+
+    def test_codex_normalize_rollout_transcript(self):
+        adapter = self._codex()
+        receive_payload = json.dumps({
+            "status": "CLAIMED", "empty": False, "consumed": True, "blocked": False,
+            "id": 42, "body": "E2E-MID-1 body",
+        })
+        records = [
+            {"timestamp": "2026-12-19T00:00:00.000Z", "type": "session_meta",
+             "payload": {"session_id": "codex-sid-1", "id": "codex-sid-1", "cwd": "/work"}},
+            {"timestamp": "2026-12-19T00:00:01.000Z", "type": "response_item",
+             "payload": {"type": "message", "role": "user",
+                         "content": [{"type": "input_text", "text": "task prompt"}]}},
+            {"timestamp": "2026-12-19T00:00:02.000Z", "type": "response_item",
+             "payload": {"type": "message", "role": "assistant",
+                         "content": [{"type": "output_text", "text": "step 1"}]}},
+            {"timestamp": "2026-12-19T00:00:03.000Z", "type": "turn_context",
+             "payload": {"model": "gpt-6-luna", "effort": "low", "cwd": "/work"}},
+            {"timestamp": "2026-12-19T00:00:04.000Z", "type": "event_msg",
+             "payload": {"type": "item_completed", "started_at_ms": BASE + 1000, "completed_at_ms": BASE + 1100,
+                         "item": {"type": "CommandExecution", "id": "cmd-1", "command": ["bash", "-lc", e2e.DEFAULT_TASK_COMMANDS[0]],
+                                  "aggregated_output": "10\n", "exit_code": 0, "status": "completed"}}},
+            {"timestamp": "2026-12-19T00:00:05.000Z", "type": "event_msg",
+             "payload": {"type": "item_completed", "started_at_ms": BASE + 2000, "completed_at_ms": BASE + 2100,
+                         "item": {"type": "CommandExecution", "id": "cmd-2",
+                                  "command": ["bash", "-lc", 'agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json'],
+                                  "aggregated_output": receive_payload, "exit_code": 0, "status": "completed"}}},
+            {"timestamp": "2026-12-19T00:00:06.000Z", "type": "response_item",
+             "payload": {"type": "message", "role": "assistant",
+                         "content": [{"type": "output_text", "text": "全部完成。\nE2E-A-DONE"}]}},
+            {"timestamp": "2026-12-19T00:00:07.000Z", "type": "event_msg",
+             "payload": {"type": "task_complete", "completed_at": BASE + 3100, "last_agent_message": "E2E-A-DONE"}},
+        ]
+        t = adapter.normalize_transcript({"kind": "codex_rollout", "records": records})
+        self.assertEqual(t.session_id, "codex-sid-1")
+        self.assertEqual([tc.kind for tc in t.tool_calls], ["task", "receive"])
+        self.assertEqual(t.tool_calls[0].task_step, 1)
+        self.assertEqual(t.tool_calls[0].completed_ms, BASE + 1100)
+        self.assertTrue(t.tool_calls[1].receive_result["claimed"])
+        self.assertEqual(t.tool_calls[1].receive_result["body"], "E2E-MID-1 body")
+        self.assertIn("E2E-A-DONE", t.assistant_texts[-1]["text"])
+        self.assertEqual(len(t.user_messages), 1)
+        self.assertEqual(len(t.idle_events), 1)
+        self.assertIn("turn_context", t.raw_keys)
+
+    def test_codex_normalize_text_fallback_and_thread_history(self):
+        adapter = self._codex()
+        receive_output = json.dumps({"status": "EMPTY", "empty": True, "consumed": False, "blocked": False})
+        records = [
+            {"timestamp": "2026-12-19T00:00:00.000Z", "type": "session_meta",
+             "payload": {"session_id": "sid-fallback", "cwd": "/work"}},
+            {"timestamp": "2026-12-19T00:00:01.000Z", "type": "response_item",
+             "payload": {"type": "function_call", "name": "shell", "call_id": "c1",
+                         "arguments": json.dumps({"command": 'agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json'})}},
+            {"timestamp": "2026-12-19T00:00:02.000Z", "type": "response_item",
+             "payload": {"type": "function_call_output", "call_id": "c1", "output": receive_output}},
+        ]
+        t = adapter.normalize_transcript(records)
+        self.assertEqual(len(t.tool_calls), 1)
+        self.assertEqual(t.tool_calls[0].kind, "receive")
+        self.assertTrue(t.tool_calls[0].receive_result["empty"])
+
+        hist = {
+            "kind": "codex_thread_history",
+            "thread_id": "thread-1",
+            "items": [
+                (json.dumps({"type": "commandExecution", "command": e2e.DEFAULT_TASK_COMMANDS[0],
+                             "aggregatedOutput": "ok", "exitCode": 0, "status": "completed", "durationMs": 50}),
+                 "commandExecution", 1, BASE + 100, None, None),
+                (json.dumps({"type": "agentMessage", "text": "E2E-A-DONE"}), "agentMessage", 2, BASE + 200, None, None),
+                (json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "task prompt"}]}),
+                 "userMessage", 3, BASE + 10, None, None),
+            ],
+            "turns": [("turn-1", "completed", BASE // 1000, (BASE + 500) // 1000, None)],
+        }
+        t2 = adapter.normalize_transcript(hist)
+        self.assertEqual(t2.session_id, "thread-1")
+        self.assertEqual(t2.tool_calls[0].kind, "task")
+        self.assertEqual(t2.tool_calls[0].completed_ms, BASE + 150)
+        self.assertEqual(t2.assistant_texts[-1]["text"], "E2E-A-DONE")
+        self.assertEqual(len(t2.user_messages), 1)
+        self.assertEqual(len(t2.idle_events), 1)
+
+    def test_agy_normalize_transcript(self):
+        adapter = self._agy()
+        receive_payload = json.dumps({
+            "status": "CLAIMED", "empty": False, "consumed": True, "blocked": False,
+            "id": 7, "body": "E2E-MID-2 body",
+        })
+        records = [
+            {"type": "USER_INPUT", "step_index": 0, "created_at": "2026-12-19T00:00:00Z", "content": "task prompt"},
+            {"type": "SYSTEM_MESSAGE", "step_index": 1, "created_at": "2026-12-19T00:00:00Z",
+             "content": "[AM Inbox] pending"},
+            {"type": "PLANNER_RESPONSE", "step_index": 2, "created_at": "2026-12-19T00:00:01Z", "content": "",
+             "tool_calls": [
+                 {"name": "run_command", "args": {"CommandLine": e2e.DEFAULT_TASK_COMMANDS[0]}},
+                 {"name": "run_command", "args": {"CommandLine": 'agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json'}},
+             ]},
+            {"type": "GENERIC", "step_index": 3, "created_at": "2026-12-19T00:00:02Z", "status": "DONE", "exit_code": 0, "content": "10\n"},
+            {"type": "GENERIC", "step_index": 4, "created_at": "2026-12-19T00:00:03Z", "status": "DONE", "exit_code": 0, "content": receive_payload},
+            {"type": "PLANNER_RESPONSE", "step_index": 5, "created_at": "2026-12-19T00:00:04Z",
+             "content": "全部完成。\nE2E-A-DONE", "tool_calls": []},
+        ]
+        t = adapter.normalize_transcript({"kind": "agy_transcript", "session_id": "agy-conv-1", "records": records})
+        self.assertEqual(t.session_id, "agy-conv-1")
+        self.assertEqual([tc.kind for tc in t.tool_calls], ["task", "receive"])
+        self.assertEqual(t.tool_calls[0].task_step, 1)
+        self.assertEqual(t.tool_calls[0].completed_ms, e2e.parse_iso_ms("2026-12-19T00:00:02Z"))
+        self.assertTrue(t.tool_calls[1].receive_result["claimed"])
+        self.assertEqual(t.tool_calls[1].receive_result["body"], "E2E-MID-2 body")
+        self.assertIn("E2E-A-DONE", t.assistant_texts[-1]["text"])
+        self.assertEqual(len(t.user_messages), 1)
+        self.assertIn("PLANNER_RESPONSE", t.raw_keys)
+
+
+class MechanismEvaluatorTests(unittest.TestCase):
+    def _codex(self):
+        return e2e.CodexAmInboxAdapter(_parse_cfg(["--mechanism", "codex-am-inbox", "--a-repeat", "3"]))
+
+    def _agy(self):
+        return e2e.AgyAmInboxAdapter(_parse_cfg(["--mechanism", "agy-am-inbox", "--a-repeat", "3"]))
+
+    def _data(self, adapter, expected_events, forbidden_events, debug_events):
+        data = _build_a_data(adapter)
+        data.debug_events = debug_events
+        data.expected_debug_events = list(expected_events)
+        data.forbidden_debug_events = list(forbidden_events)
+        data.empty_event = "EMPTY"
+        return data
+
+    def test_codex_event_evidence_any_of_and_forbidden(self):
+        adapter = self._codex()
+        expected = ["AFTER_REMIND|BEFORE_DEFER"]
+        forbidden = ["FAIL_OPEN_*"]
+        only_after = [
+            _debug(500, "EMPTY", 0, "-"),
+            _debug(1700, "AFTER_REMIND", 3, "100"),
+            _debug(4450, "EMPTY", 0, "-"),
+        ]
+        report = _pass_cleanup(e2e.evaluate_busy_run(self._data(adapter, expected, forbidden, only_after), adapter))
+        self.assertEqual(report["verdict"], "PASS", msg=report["failures"])
+        only_defer = [
+            _debug(500, "EMPTY", 0, "-"),
+            _debug(1700, "BEFORE_DEFER", 3, "100"),
+            _debug(4450, "EMPTY", 0, "-"),
+        ]
+        report = _pass_cleanup(e2e.evaluate_busy_run(self._data(adapter, expected, forbidden, only_defer), adapter))
+        self.assertEqual(report["verdict"], "PASS", msg=report["failures"])
+        no_evidence = [_debug(500, "EMPTY", 0, "-"), _debug(4450, "EMPTY", 0, "-")]
+        report = _pass_cleanup(e2e.evaluate_busy_run(self._data(adapter, expected, forbidden, no_evidence), adapter))
+        self.assertFalse(report["checks"]["debug_expected_events"])
+        self.assertEqual(report["verdict"], "FAIL")
+        fail_open = only_defer + [_debug(2000, "FAIL_OPEN_TIMEOUT", None, "-")]
+        report = _pass_cleanup(e2e.evaluate_busy_run(self._data(adapter, expected, forbidden, fail_open), adapter))
+        self.assertFalse(report["checks"]["debug_no_forbidden_events"])
+        self.assertEqual(report["checks_detail"]["before_failopen_count"], 1)
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_agy_event_evidence_and_idle_terminal(self):
+        adapter = self._agy()
+        expected = ["BEFORE_REMIND|BEFORE_DEFER"]
+        forbidden = ["FAIL_OPEN_*"]
+        only_remind = [
+            _debug(500, "EMPTY", 0, "-"),
+            _debug(1700, "BEFORE_REMIND", 3, "100"),
+            _debug(4450, "EMPTY", 0, "-"),
+        ]
+        report = _pass_cleanup(e2e.evaluate_busy_run(self._data(adapter, expected, forbidden, only_remind), adapter))
+        self.assertEqual(report["verdict"], "PASS", msg=report["failures"])
+        no_evidence = [_debug(500, "EMPTY", 0, "-"), _debug(4450, "EMPTY", 0, "-")]
+        report = _pass_cleanup(e2e.evaluate_busy_run(self._data(adapter, expected, forbidden, no_evidence), adapter))
+        self.assertFalse(report["checks"]["debug_expected_events"])
+        self.assertEqual(report["verdict"], "FAIL")
+        stop_after_clear = only_remind + [_debug(4500, "STOP_CONTINUE", 1, "101")]
+        report = _pass_cleanup(e2e.evaluate_busy_run(self._data(adapter, expected, forbidden, stop_after_clear), adapter))
+        self.assertFalse(report["checks"]["no_reminder_or_defer_after_clear"])
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_codex_scenario_b(self):
+        adapter = self._codex()
+        data = _build_b_data(adapter)
+        data.debug_events = [
+            _debug(1500, "BEFORE_DEFER", 1, "200"),
+            _debug(2351, "EMPTY", 0, "-"),
+        ]
+        data.expected_debug_events = ["AFTER_REMIND|BEFORE_DEFER"]
+        data.forbidden_debug_events = ["FAIL_OPEN_*"]
+        report = _pass_cleanup(e2e.evaluate_busy_run(data, adapter))
+        self.assertEqual(report["verdict"], "PASS", msg=report["failures"])
+
+
+class HookScenarioCTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="strict-e2e-hook-c-")
+        self.debug_log = os.path.join(self.tmp, "debug.log")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_hook_script(self, path, body):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\n" + body)
+        os.chmod(path, 0o700)
+
+    def _make_codex_cfg(self, script, hooks_path=None):
+        codex_home = os.path.join(self.tmp, "codex-home")
+        os.makedirs(codex_home, exist_ok=True)
+        if hooks_path is None:
+            hooks_path = os.path.join(codex_home, "hooks.json")
+            command = f"{shlex.quote(sys.executable)} -I -B {shlex.quote(script)}"
+            with open(hooks_path, "w", encoding="utf-8") as f:
+                json.dump({"hooks": {
+                    "PreToolUse": [{"hooks": [{"type": "command", "command": command + " --event PreToolUse", "timeout": 5}]}],
+                    "PostToolUse": [{"hooks": [{"type": "command", "command": command + " --event PostToolUse", "timeout": 5}]}],
+                }}, f)
+        cfg = e2e.Config(
+            scenarios=["C"],
+            mechanism="codex-am-inbox",
+            base_profile="",
+            debug_profile="fake-debug-codex",
+            debug_log=self.debug_log,
+            output_dir=os.path.join(self.tmp, "evidence-codex"),
+            work_root_base=self.tmp,
+            run_id="c-codex",
+            codex_home=codex_home,
+            hook_config=hooks_path,
+        ).normalized()
+        return cfg
+
+    def _run_c(self, cfg, adapter):
+        e = e2e.E2ERunner(cfg, adapter)
+        e.work_root = os.path.join(self.tmp, "work-" + cfg.run_id)
+        os.makedirs(e.work_root, exist_ok=True)
+        report = e.run_scenario_c()
+        e.finalize_reports([report], {"ok": True, "sessions": [], "profile": {}, "debug_log": {}, "work_root": {}})
+        return report
+
+    def test_codex_hook_c_pass_zero_intrusion(self):
+        script = os.path.join(self.tmp, "codex_am_inbox.py")
+        seen = os.path.join(self.tmp, "seen_events.txt")
+        self._write_hook_script(script, f"""
+import json, os, sys
+raw = sys.stdin.read()
+try:
+    payload = json.loads(raw)
+except Exception:
+    payload = {{}}
+with open({seen!r}, "a", encoding="utf-8") as fh:
+    fh.write(str(payload.get("hook_event_name")) + "\\n")
+if os.environ.get("AGENT_MANAGER_SESSION_ID") or os.environ.get("AM_SESSION_ID"):
+    sys.stdout.write("AM-ENV-LEAK")
+    sys.exit(7)
+sys.exit(0)
+""")
+        cfg = self._make_codex_cfg(script)
+        adapter = e2e.load_adapter(cfg)
+        report = self._run_c(cfg, adapter)
+        self.assertEqual(report["verdict"], "PASS", msg=report["failures"])
+        self.assertTrue(report["checks"]["hook_installed_verified"])
+        self.assertTrue(report["checks"]["probe_expected_output"])
+        self.assertTrue(report["checks"]["fake_cli_not_called"])
+        self.assertTrue(report["checks"]["no_debug_log_written"])
+        self.assertTrue(report["checks"]["no_leftover_standalone_process"])
+        with open(seen, encoding="utf-8") as fh:
+            self.assertEqual([x.strip() for x in fh if x.strip()], ["PreToolUse", "PostToolUse"])
+        self.assertEqual(report["checks_detail"]["hook_verification"]["source"], "hooks_config")
+
+    def test_codex_hook_c_fails_on_output_or_fake_cli_call(self):
+        noisy_dir = os.path.join(self.tmp, "noisy")
+        os.makedirs(noisy_dir, exist_ok=True)
+        script = os.path.join(noisy_dir, "codex_am_inbox.py")
+        self._write_hook_script(script, """
+import os, subprocess, sys
+sys.stdin.read()
+cli = os.environ.get("CODEX_AM_INBOX_CLI")
+if cli:
+    subprocess.run([cli, "inbox-count", "sid", "--head", "--json"], check=False)
+sys.stdout.write("unexpected-output")
+sys.exit(0)
+""")
+        cfg = self._make_codex_cfg(script)
+        report = self._run_c(cfg, e2e.load_adapter(cfg))
+        self.assertFalse(report["checks"]["probe_expected_output"])
+        self.assertFalse(report["checks"]["fake_cli_not_called"])
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_codex_hook_c_fails_when_config_missing_or_bad(self):
+        script = os.path.join(self.tmp, "codex_am_inbox.py")
+        self._write_hook_script(script, "import sys\nsys.stdin.read()\n")
+        bad_hooks = os.path.join(self.tmp, "bad-hooks.json")
+        with open(bad_hooks, "w", encoding="utf-8") as f:
+            json.dump({"hooks": {"PreToolUse": []}}, f)
+        cfg = self._make_codex_cfg(script, hooks_path=bad_hooks)
+        report = self._run_c(cfg, e2e.load_adapter(cfg))
+        self.assertFalse(report["checks"]["hook_installed_verified"])
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def _make_agy_cfg(self, plugin_dir):
+        hooks_path = os.path.join(plugin_dir, "hooks.json")
+        cfg = e2e.Config(
+            scenarios=["C"],
+            mechanism="agy-am-inbox",
+            base_profile="",
+            debug_profile="fake-debug-agy",
+            debug_log=self.debug_log,
+            output_dir=os.path.join(self.tmp, "evidence-agy"),
+            work_root_base=self.tmp,
+            run_id="c-agy",
+            agy_root=os.path.join(self.tmp, "agy-root"),
+            hook_config=hooks_path,
+        ).normalized()
+        return cfg
+
+    def test_agy_hook_c_pass_and_config_verified(self):
+        plugin_dir = os.path.join(self.tmp, "agy-plugin")
+        os.makedirs(plugin_dir, exist_ok=True)
+        script = os.path.join(plugin_dir, "agy_am_inbox.py")
+        self._write_hook_script(script, """
+import json, os, sys
+payload = json.loads(sys.stdin.read() or "{}")
+if os.environ.get("AGENT_MANAGER_SESSION_ID") or os.environ.get("AM_SESSION_ID"):
+    sys.stdout.write("AM-ENV-LEAK")
+    sys.exit(7)
+sys.exit(0)
+""")
+        with open(os.path.join(plugin_dir, "plugin.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "agy-am-inbox", "version": "0.1.0"}, f)
+        handler = {"type": "command", "command": "./agy_am_inbox.py --protocol native", "timeout": 5}
+        with open(os.path.join(plugin_dir, "hooks.json"), "w", encoding="utf-8") as f:
+            json.dump({"agy-am-inbox": {
+                "enabled": True,
+                "PreToolUse": [{"matcher": "*", "hooks": [handler]}],
+                "PreInvocation": [handler],
+                "Stop": [handler],
+            }}, f)
+        cfg = self._make_agy_cfg(plugin_dir)
+        report = self._run_c(cfg, e2e.load_adapter(cfg))
+        self.assertEqual(report["verdict"], "PASS", msg=report["failures"])
+        self.assertTrue(report["checks"]["hook_installed_verified"])
+        self.assertEqual(report["checks_detail"]["hook_verification"]["config_events_found"],
+                         ["PreInvocation", "PreToolUse", "Stop"])
+        self.assertEqual(report["checks_detail"]["probes"][0]["name"], "PreInvocation")
+        self.assertEqual(report["checks_detail"]["probes"][1]["name"], "PreToolUse")
+
+    def test_agy_hook_c_explicit_script_override(self):
+        script = os.path.join(self.tmp, "custom_agy_hook.py")
+        self._write_hook_script(script, "import sys\nsys.stdin.read()\n")
+        plugin_dir = os.path.join(self.tmp, "agy-plugin-empty")
+        os.makedirs(plugin_dir, exist_ok=True)
+        cfg = self._make_agy_cfg(plugin_dir)
+        cfg.hook_script = script
+        report = self._run_c(cfg, e2e.load_adapter(cfg))
+        self.assertEqual(report["verdict"], "PASS", msg=report["failures"])
+        self.assertEqual(report["checks_detail"]["hook_verification"]["source"], "explicit")
 
 
 if __name__ == "__main__":

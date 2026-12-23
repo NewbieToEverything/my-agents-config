@@ -32,7 +32,7 @@
 
 - 每场景独立临时目录、唯一会话名（避开 `main`/`main-*`/`Hermes`）；等待精确 footer（默认 `Build · DeepSeek V4.1 Flash 1214 OpenCode Go · max`）。
 - 临时 debug profile：`agent-manager env show <base> --json` 程序化复制配置到新 profile 并追加 debug env；禁止打印值/凭据；finally 中 `env rm` 并回读确认消失。
-- debug 日志按运行记录偏移切片；采集 `agent-manager snapshot --json`、`agent-manager-cli inbox-count <sid> --head --json` 高频/里程碑采样、`opencode session export`（会话工作目录内，仅脱敏必要字段）、状态/步数/时间线、debug 事件与逐次判定。
+- debug 日志按运行记录偏移切片；采集 `agent-manager snapshot --json`、`agent-manager-cli inbox-count <sid> --head --json` 高频/里程碑采样、机制对应 transcript（OpenCode `opencode session export`；Codex rollout/thread_history；agy `transcript_full.jsonl`；仅脱敏必要字段）、状态/步数/时间线、debug 事件与逐次判定。
 - 输出目录保留脱敏证据与失败现场；结论输出逐次时间线、PASS/FAIL 与整体非零退出码。
 
 ## 安全红线与 Fail-Open
@@ -50,4 +50,4 @@
 ## 复用工具与适配
 
 - 工具：`~/projects/my-agents-config/tools/agent-message-e2e/strict_e2e.py`（Python3 标准库，支持 `--help`、`--dry-run`、`--self-test`；自测 `python3 test_strict_e2e.py`）。
-- 默认适配 OpenCode + Agent Manager + `opencode-am-inbox`（`AFTER_APPEND/STEER_SENT/BEFORE_DEFER/EMPTY`）；通过参数（机制名、base profile、debug env/日志、预期事件、receive 识别规则、任务步数/标记、A 复跑次数、场景、输出目录）或 `--adapter-path` 接入其他机制；见同目录 `README.md`。
+- 默认适配 OpenCode + Agent Manager + `opencode-am-inbox`（`AFTER_APPEND/STEER_SENT/BEFORE_DEFER/EMPTY`）；内置适配 `codex-am-inbox`（`AFTER_REMIND/BEFORE_DEFER`、`FAIL_OPEN_*` 禁止、rollout/thread_history transcript、hook 直接探针场景 C）与 `agy-am-inbox`（`BEFORE_REMIND/BEFORE_DEFER`、`FAIL_OPEN_*` 禁止、`transcript_full.jsonl`、hook 直接探针场景 C），均沿用上述核心判据与场景；通过参数（机制名、base profile、debug env/日志、预期事件、receive 识别规则、任务步数/标记、A 复跑次数、场景、输出目录）或 `--adapter-path` 接入其他机制；见同目录 `README.md`。

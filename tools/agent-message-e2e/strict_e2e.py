@@ -3,6 +3,7 @@
 
 Default adapter: OpenCode + Agent Manager + opencode-am-inbox debug events
 (AFTER_APPEND / STEER_SENT / BEFORE_DEFER / BEFORE_FAILOPEN / STEER_ERR / EMPTY).
+Built-in adapters also cover Codex (codex-am-inbox) and agy (agy-am-inbox).
 
 The harness implements the mandatory acceptance rule from
 my-agents-config/rules/AGENT_MESSAGING_TESTING.md: messages sent during a long
@@ -24,6 +25,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -42,6 +44,121 @@ DEFAULT_FOOTER = "Build · DeepSeek V4.1 Flash 1214 OpenCode Go · max"
 DEFAULT_DEBUG_LOG = "~/.local/state/agent-scheduler/opencode-am-inbox.log"
 DEFAULT_PLUGIN_LOG = "~/.local/share/opencode/log/opencode.log"
 DEFAULT_RECEIVE_REGEX = r"agent-manager-cli\s+receive\b"
+DEFAULT_CODEX_DEBUG_LOG = "~/.local/state/agent-scheduler/codex-am-inbox.log"
+DEFAULT_AGY_DEBUG_LOG = "~/.local/state/agent-scheduler/agy-am-inbox.log"
+DEFAULT_CODEX_FOOTER = "GPT-6-Luna low"
+DEFAULT_AGY_FOOTER = "Gemini Helium (Low)"
+
+# Expected event expressions: comma-separated terms are AND requirements; `|`
+# inside a term means any of its alternatives; a trailing `*` matches a prefix.
+MECHANISM_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "opencode-am-inbox": {
+        "agent_tool": "opencode",
+        "base_profile": "ds-auto-go",
+        "debug_env": "OPENCODE_AM_INBOX_DEBUG",
+        "debug_env_value": "1",
+        "debug_log": DEFAULT_DEBUG_LOG,
+        "expected_debug_events": ["AFTER_APPEND", "STEER_SENT"],
+        "forbidden_debug_events": ["STEER_ERR"],
+        "empty_debug_event": "EMPTY",
+        "footer": DEFAULT_FOOTER,
+        "plugin_id": "opencode-am-inbox",
+        "plugin_log": DEFAULT_PLUGIN_LOG,
+    },
+    "codex-am-inbox": {
+        "agent_tool": "codex",
+        "base_profile": "",
+        "debug_env": "CODEX_AM_INBOX_DEBUG",
+        "debug_env_value": "1",
+        "debug_log": DEFAULT_CODEX_DEBUG_LOG,
+        "expected_debug_events": ["AFTER_REMIND|BEFORE_DEFER"],
+        "forbidden_debug_events": ["FAIL_OPEN_*"],
+        "empty_debug_event": "EMPTY",
+        "footer": DEFAULT_CODEX_FOOTER,
+        "plugin_id": "codex-am-inbox",
+        "plugin_log": DEFAULT_PLUGIN_LOG,
+    },
+    "agy-am-inbox": {
+        "agent_tool": "antigravity",
+        "base_profile": "",
+        "debug_env": "AGY_AM_INBOX_DEBUG",
+        "debug_env_value": "1",
+        "debug_log": DEFAULT_AGY_DEBUG_LOG,
+        "expected_debug_events": ["BEFORE_REMIND|BEFORE_DEFER"],
+        "forbidden_debug_events": ["FAIL_OPEN_*"],
+        "empty_debug_event": "EMPTY",
+        "footer": DEFAULT_AGY_FOOTER,
+        "plugin_id": "agy-am-inbox",
+        "plugin_log": DEFAULT_PLUGIN_LOG,
+    },
+}
+
+
+def normalize_agent_tool(tool: Optional[str]) -> Optional[str]:
+    if not isinstance(tool, str):
+        return tool
+    value = tool.strip()
+    if value.lower() == "agy":
+        return "antigravity"
+    return value
+
+
+def resolve_mechanism(mechanism: Optional[str], agent_tool: Optional[str]) -> str:
+    if isinstance(mechanism, str) and mechanism.strip():
+        return mechanism.strip()
+    tool = (agent_tool or "").strip().lower()
+    if tool == "codex":
+        return "codex-am-inbox"
+    if tool in ("agy", "antigravity"):
+        return "agy-am-inbox"
+    return "opencode-am-inbox"
+
+
+def mechanism_defaults(mechanism: Optional[str]) -> Dict[str, Any]:
+    key = (mechanism or "opencode-am-inbox").strip()
+    base = MECHANISM_DEFAULTS.get(key) or MECHANISM_DEFAULTS["opencode-am-inbox"]
+    out = dict(base)
+    out["expected_debug_events"] = list(base["expected_debug_events"])
+    out["forbidden_debug_events"] = list(base["forbidden_debug_events"])
+    return out
+
+
+def _event_pattern_matches(pattern: str, code: str) -> bool:
+    p = (pattern or "").strip()
+    if not p:
+        return False
+    if p.endswith("*"):
+        return code.startswith(p[:-1])
+    return code == p
+
+
+def _event_expr_matches(expr: str, codes: Iterable[str]) -> bool:
+    options = [x.strip() for x in (expr or "").split("|") if x.strip()]
+    codes_list = list(codes)
+    return any(_event_pattern_matches(opt, code) for opt in options for code in codes_list)
+
+
+def _content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                for key in ("text", "content"):
+                    value = item.get(key)
+                    if isinstance(value, str):
+                        parts.append(value)
+                        break
+        return "\n".join(p for p in parts if p)
+    if isinstance(content, dict):
+        for key in ("text", "content"):
+            value = content.get(key)
+            if isinstance(value, str):
+                return value
+    return ""
 
 DEFAULT_TASK_COMMANDS = [
     "find /usr/lib -maxdepth 2 -type f | wc -l",
@@ -229,6 +346,7 @@ class CommandRunner:
         env: Optional[Dict[str, str]] = None,
         timeout: float = 30.0,
         log_argv: Optional[Sequence[str]] = None,
+        stdin_text: Optional[str] = None,
     ) -> CommandResult:
         start = time.monotonic()
         display = list(log_argv) if log_argv is not None else [str(a) for a in argv]
@@ -239,7 +357,7 @@ class CommandRunner:
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                 text=True,
                 errors="replace",
                 start_new_session=True,
@@ -256,7 +374,7 @@ class CommandRunner:
             )
         timed_out = False
         try:
-            out, err = proc.communicate(timeout=max(0.1, timeout))
+            out, err = proc.communicate(input=stdin_text, timeout=max(0.1, timeout))
             rc: Optional[int] = proc.returncode
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -439,6 +557,8 @@ class Adapter:
     reminder_events = ("AFTER_APPEND", "STEER_SENT")
     task_commands = DEFAULT_TASK_COMMANDS
     shell_tool_names = {"shell", "bash"}
+    terminal_statuses = ("finished", "dead")
+    c_mode = "opencode-standalone"
 
     def __init__(self, config: Optional[Any] = None):
         self.config = None
@@ -678,6 +798,66 @@ class Adapter:
         return "other", None
 
     # ---- parsing -----------------------------------------------------------
+
+    def is_terminal_status(self, status: Any) -> bool:
+        return status in self.terminal_statuses
+
+    def _build_tool_calls(self, raw_tools: List[dict]) -> List[ToolCall]:
+        tool_calls: List[ToolCall] = []
+        for i, raw in enumerate(raw_tools):
+            name = raw.get("name") or ""
+            command = raw.get("command") or ""
+            explicit_step = raw.get("task_step")
+            if explicit_step is not None:
+                try:
+                    explicit_step = int(explicit_step)
+                except Exception:
+                    explicit_step = None
+            explicit_kind = raw.get("kind")
+            kind, task_step = self.classify_tool_call(name, command, explicit_step, explicit_kind)
+            output_text = raw.get("output_text") or ""
+            if not isinstance(output_text, str):
+                output_text = str(output_text)
+            receive_result = self.parse_receive_result(output_text) if kind == "receive" else None
+            has_reminder = raw.get("has_reminder")
+            if has_reminder is None:
+                has_reminder = "[AM Inbox]" in output_text
+            has_defer = raw.get("has_defer_notice")
+            if has_defer is None:
+                has_defer = "[AM Inbox 暂缓]" in output_text
+            created = raw.get("created_ms")
+            completed = raw.get("completed_ms")
+            if isinstance(created, str):
+                created = _ms_from_any(created)
+            if isinstance(completed, str):
+                completed = _ms_from_any(completed)
+            order_val = raw.get("order", i)
+            try:
+                order_val = int(order_val)
+            except Exception:
+                order_val = i
+            tool_calls.append(
+                ToolCall(
+                    order=order_val,
+                    msg_index=raw.get("msg_index"),
+                    created_ms=created,
+                    completed_ms=completed,
+                    name=str(name),
+                    command=str(command),
+                    output_text=output_text,
+                    kind=kind,
+                    task_step=task_step,
+                    state_status=raw.get("state_status"),
+                    exit_code=raw.get("exit_code") if isinstance(raw.get("exit_code"), int) else None,
+                    has_reminder=bool(has_reminder),
+                    has_defer_notice=bool(has_defer),
+                    receive_result=receive_result,
+                )
+            )
+        tool_calls.sort(key=lambda tc: (tc.created_ms if tc.created_ms is not None else 10**18, tc.order))
+        for i, tc in enumerate(tool_calls):
+            tc.order = i
+        return tool_calls
 
     def parse_debug_line(self, line: str) -> Optional[DebugEvent]:
         s = line.strip()
@@ -921,58 +1101,7 @@ class Adapter:
         assistant_texts.sort(key=lambda a: (a.get("created_ms") or 0, a.get("msg_index") if isinstance(a.get("msg_index"), int) else 0))
 
         # Build normalized ToolCall objects.
-        tool_calls: List[ToolCall] = []
-        for i, raw in enumerate(raw_tools):
-            name = raw.get("name") or ""
-            command = raw.get("command") or ""
-            explicit_step = raw.get("task_step")
-            if explicit_step is not None:
-                try:
-                    explicit_step = int(explicit_step)
-                except Exception:
-                    explicit_step = None
-            explicit_kind = raw.get("kind")
-            kind, task_step = self.classify_tool_call(name, command, explicit_step, explicit_kind)
-            output_text = raw.get("output_text") or ""
-            receive_result = self.parse_receive_result(output_text) if kind == "receive" else None
-            has_reminder = raw.get("has_reminder")
-            if has_reminder is None:
-                has_reminder = "[AM Inbox]" in output_text
-            has_defer = raw.get("has_defer_notice")
-            if has_defer is None:
-                has_defer = "[AM Inbox 暂缓]" in output_text
-            created = raw.get("created_ms")
-            completed = raw.get("completed_ms")
-            if isinstance(created, str):
-                created = _ms_from_any(created)
-            if isinstance(completed, str):
-                completed = _ms_from_any(completed)
-            order_val = raw.get("order", i)
-            try:
-                order_val = int(order_val)
-            except Exception:
-                order_val = i
-            tool_calls.append(
-                ToolCall(
-                    order=order_val,
-                    msg_index=raw.get("msg_index"),
-                    created_ms=created,
-                    completed_ms=completed,
-                    name=str(name),
-                    command=str(command),
-                    output_text=str(output_text),
-                    kind=kind,
-                    task_step=task_step,
-                    state_status=raw.get("state_status"),
-                    exit_code=raw.get("exit_code") if isinstance(raw.get("exit_code"), int) else None,
-                    has_reminder=bool(has_reminder),
-                    has_defer_notice=bool(has_defer),
-                    receive_result=receive_result,
-                )
-            )
-        tool_calls.sort(key=lambda tc: (tc.created_ms if tc.created_ms is not None else 10**18, tc.order))
-        for i, tc in enumerate(tool_calls):
-            tc.order = i
+        tool_calls = self._build_tool_calls(raw_tools)
         return ParsedTranscript(
             session_id=session_id,
             tool_calls=tool_calls,
@@ -997,9 +1126,802 @@ class Adapter:
                 return s
         return None
 
+    def export_transcript(self, runner: "E2ERunner", sid: str, workspace: str) -> Tuple[ParsedTranscript, dict]:
+        """Read and normalize the conversation transcript for a session."""
+        sess, _ = runner.snapshot_session(sid)
+        ses_id = (sess or {}).get("agent_session_id")
+        cfg = runner.cfg
+        meta: Dict[str, Any] = {"agent_session_id": ses_id, "cwd": workspace}
+        if not ses_id:
+            try:
+                listed = runner.runner.run(
+                    [cfg.opencode_bin, "session", "list", "--format", "json"],
+                    cwd=workspace,
+                    timeout=cfg.export_timeout,
+                )
+                if listed.ok:
+                    arr = json.loads(listed.stdout)
+                    if isinstance(arr, list):
+                        candidates = []
+                        for item in arr:
+                            if not isinstance(item, dict):
+                                continue
+                            loc = item.get("directory") or ((item.get("location") or {}).get("directory"))
+                            if loc == workspace:
+                                candidates.append(item)
+                        if not candidates and arr:
+                            candidates = arr[:1]
+                        for c in candidates:
+                            for key in ("id", "session_id", "sessionId"):
+                                if isinstance(c.get(key), str):
+                                    ses_id = c[key]
+                                    break
+                            if ses_id:
+                                break
+            except Exception as exc:
+                meta["list_error"] = f"{type(exc).__name__}: {exc}"
+        if not ses_id:
+            raise RuntimeError("未找到会话 agent_session_id，无法 export transcript")
+        meta["agent_session_id"] = ses_id
+        res = runner.runner.run(
+            [cfg.opencode_bin, "session", "export", ses_id],
+            cwd=workspace,
+            timeout=cfg.export_timeout,
+        )
+        meta["export_rc"] = res.rc
+        meta["export_timed_out"] = res.timed_out
+        if not res.ok:
+            raise RuntimeError(f"opencode session export 失败 rc={res.rc} timed_out={res.timed_out}")
+        try:
+            data = json.loads(res.stdout)
+        except Exception as exc:
+            raise RuntimeError(f"opencode session export 返回非 JSON: {type(exc).__name__}") from None
+        parsed = self.normalize_transcript(data)
+        meta["parsed_session_id"] = parsed.session_id
+        meta["transcript_source"] = "opencode_session_export"
+        return parsed, meta
+
 
 class OpenCodeAmInboxAdapter(Adapter):
     pass
+
+
+class CodexAmInboxAdapter(Adapter):
+    """Codex hook adapter: PreToolUse deny/allow + PostToolUse additionalContext."""
+
+    mechanism_name = "codex-am-inbox"
+    plugin_id = "codex-am-inbox"
+    default_expected_events = ("AFTER_REMIND|BEFORE_DEFER",)
+    default_forbidden_events = ("FAIL_OPEN_*",)
+    reminder_events = ("AFTER_REMIND", "BEFORE_DEFER")
+    before_defer_event = "BEFORE_DEFER"
+    before_failopen_event = "FAIL_OPEN_*"
+    steer_err_event = "STEER_ERR"
+    shell_tool_names = {"shell", "bash", "shell_command", "exec_command", "unified_exec", "command", "exec"}
+    c_mode = "hook-command"
+
+    @staticmethod
+    def extract_command(args: Any) -> str:
+        if isinstance(args, str):
+            return args
+        if not isinstance(args, dict):
+            return ""
+        for key in ("CommandLine", "command", "cmd", "script"):
+            value = args.get(key)
+            if isinstance(value, str):
+                return value
+            if isinstance(value, list) and value and all(isinstance(x, str) for x in value):
+                return "\n".join(value)
+        return ""
+
+    @staticmethod
+    def _command_from_payload(command: Any) -> str:
+        if isinstance(command, str):
+            return command
+        if isinstance(command, list):
+            pieces = [x for x in command if isinstance(x, str)]
+            if len(pieces) >= 3 and pieces[-1]:
+                return pieces[-1]
+            return " ".join(pieces)
+        return ""
+
+    def _codex_home(self, cfg: Any) -> str:
+        home = getattr(cfg, "codex_home", "") or os.environ.get("CODEX_HOME") or "~/.codex"
+        return os.path.expanduser(home)
+
+    def _find_rollout_path(self, codex_home: str, ses_id: str) -> Optional[str]:
+        state_db = os.path.join(codex_home, "state_5.sqlite")
+        if os.path.isfile(state_db):
+            try:
+                con = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True)
+                try:
+                    row = con.execute("SELECT rollout_path FROM threads WHERE id = ?", (ses_id,)).fetchone()
+                finally:
+                    con.close()
+                if row and isinstance(row[0], str) and os.path.isfile(row[0]):
+                    return row[0]
+            except Exception:
+                pass
+        candidates: List[Tuple[float, str]] = []
+        for sub in ("sessions", "archived_sessions"):
+            root = os.path.join(codex_home, sub)
+            if not os.path.isdir(root):
+                continue
+            for dp, _dn, filenames in os.walk(root):
+                for name in filenames:
+                    if not (name.startswith("rollout-") and name.endswith(".jsonl")):
+                        continue
+                    path = os.path.join(dp, name)
+                    try:
+                        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                            first = fh.readline(2_000_000)
+                        rec = json.loads(first)
+                        if not isinstance(rec, dict) or rec.get("type") != "session_meta":
+                            continue
+                        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+                        rid = payload.get("session_id") or payload.get("id")
+                        if rid == ses_id:
+                            candidates.append((os.path.getmtime(path), path))
+                    except Exception:
+                        continue
+        if candidates:
+            candidates.sort(reverse=True)
+            return candidates[0][1]
+        return None
+
+    def _load_thread_history(self, codex_home: str, ses_id: str) -> Optional[dict]:
+        db_path = os.path.join(codex_home, "thread_history_1.sqlite")
+        if not os.path.isfile(db_path):
+            return None
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                items = con.execute(
+                    "SELECT item_json, item_type, rollout_ordinal, created_at_ms, started_at_ms, completed_at_ms "
+                    "FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal",
+                    (ses_id,),
+                ).fetchall()
+                try:
+                    turns = con.execute(
+                        "SELECT turn_id, status, started_at, completed_at, error_json "
+                        "FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal",
+                        (ses_id,),
+                    ).fetchall()
+                except Exception:
+                    turns = []
+            finally:
+                con.close()
+        except Exception:
+            return None
+        if not items and not turns:
+            return None
+        return {"kind": "codex_thread_history", "thread_id": ses_id, "items": items, "turns": turns}
+
+    def export_transcript(self, runner: "E2ERunner", sid: str, workspace: str) -> Tuple[ParsedTranscript, dict]:
+        sess, _ = runner.snapshot_session(sid)
+        ses_id = (sess or {}).get("agent_session_id")
+        codex_home = self._codex_home(runner.cfg)
+        meta: Dict[str, Any] = {
+            "agent_session_id": ses_id,
+            "cwd": workspace,
+            "codex_home": codex_home,
+        }
+        if not ses_id:
+            raise RuntimeError("未找到会话 agent_session_id，无法读取 Codex transcript")
+        path = self._find_rollout_path(codex_home, ses_id)
+        if path:
+            records: List[dict] = []
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        obj = json.loads(stripped)
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict):
+                        records.append(obj)
+            try:
+                rel_path = os.path.relpath(path, codex_home)
+            except Exception:
+                rel_path = os.path.basename(path)
+            meta["transcript_source"] = "codex_rollout"
+            meta["transcript_path"] = rel_path
+            data: Any = {"kind": "codex_rollout", "records": records}
+        else:
+            hist = self._load_thread_history(codex_home, ses_id)
+            if hist is None:
+                raise RuntimeError("未找到 Codex rollout 或 thread_history transcript")
+            meta["transcript_source"] = "codex_thread_history"
+            data = hist
+        parsed = self.normalize_transcript(data)
+        meta["parsed_session_id"] = parsed.session_id
+        return parsed, meta
+
+    def normalize_transcript(self, export_data: Any) -> ParsedTranscript:
+        if isinstance(export_data, dict) and export_data.get("kind") == "codex_thread_history":
+            return self._normalize_thread_history(export_data)
+        if isinstance(export_data, dict) and isinstance(export_data.get("records"), list):
+            records = export_data["records"]
+        elif isinstance(export_data, list):
+            records = export_data
+        elif isinstance(export_data, dict) and isinstance(export_data.get("messages"), list):
+            return super().normalize_transcript(export_data)
+        else:
+            raise ValueError("codex transcript data is not a rollout record list")
+
+        session_id: Optional[str] = None
+        raw_tools: List[dict] = []
+        ce_tools: List[dict] = []
+        assistant_texts: List[dict] = []
+        fallback_assistant: List[dict] = []
+        user_messages: List[dict] = []
+        fallback_user: List[dict] = []
+        idle_events: List[dict] = []
+        raw_keys: List[str] = []
+        call_map: Dict[str, dict] = {}
+        response_calls: List[dict] = []
+        seq = 0
+        last_agent_message: Optional[str] = None
+        last_agent_message_ts: Optional[int] = None
+
+        def add_assistant(created_ms: Optional[int], text: str, msg_index: Any) -> None:
+            if not isinstance(text, str) or not text.strip():
+                return
+            assistant_texts.append({"msg_index": msg_index, "created_ms": created_ms, "text": text.strip()})
+
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            top_type = rec.get("type")
+            if isinstance(top_type, str):
+                raw_keys.append(top_type)
+            ts = _ms_from_any(rec.get("timestamp"))
+            payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+            if top_type == "session_meta":
+                for cand in (payload.get("session_id"), payload.get("id"), payload.get("thread_id")):
+                    if isinstance(cand, str) and cand:
+                        session_id = cand
+                        break
+            elif top_type == "response_item":
+                ptype = payload.get("type")
+                if ptype == "message":
+                    role = str(payload.get("role") or "").lower()
+                    text = _content_to_text(payload.get("content") if payload.get("content") is not None else payload.get("text"))
+                    if role == "assistant":
+                        add_assistant(ts, text, seq)
+                    elif role == "user":
+                        if text.strip():
+                            user_messages.append({"msg_index": seq, "created_ms": ts, "text": text})
+                elif ptype in ("custom_tool_call", "function_call", "local_shell_call"):
+                    seq += 1
+                    name = str(payload.get("name") or ptype)
+                    call_id = payload.get("call_id") or payload.get("id") or f"call-{seq}"
+                    command = ""
+                    raw_args: Any = None
+                    if ptype == "local_shell_call":
+                        action = payload.get("action")
+                        if isinstance(action, dict):
+                            raw_args = action
+                        else:
+                            raw_args = payload
+                    elif ptype == "function_call":
+                        args = payload.get("arguments")
+                        if isinstance(args, str):
+                            try:
+                                parsed_args = json.loads(args)
+                            except Exception:
+                                parsed_args = None
+                            if isinstance(parsed_args, dict):
+                                raw_args = parsed_args
+                                command = self.extract_command(parsed_args)
+                            elif args.strip().startswith("{") is False and name.lower() in self.shell_tool_names:
+                                command = args
+                        elif isinstance(args, dict):
+                            raw_args = args
+                            command = self.extract_command(args)
+                    else:
+                        inp = payload.get("input")
+                        if isinstance(inp, dict):
+                            raw_args = inp
+                            command = self.extract_command(inp)
+                        elif isinstance(inp, str):
+                            try:
+                                parsed_inp = json.loads(inp)
+                            except Exception:
+                                parsed_inp = None
+                            if isinstance(parsed_inp, dict):
+                                raw_args = parsed_inp
+                                command = self.extract_command(parsed_inp)
+                            elif name.lower() in self.shell_tool_names and name.lower() != "exec":
+                                command = inp
+                            elif name.lower() == "exec":
+                                m = re.search(r"\bcmd\s*:\s*(['\"])(.*?)\1", inp, re.S)
+                                if m:
+                                    command = m.group(2)
+                    entry = {
+                        "name": name,
+                        "command": command,
+                        "output_text": "",
+                        "created_ms": ts,
+                        "completed_ms": None,
+                        "msg_index": seq,
+                        "state_status": None,
+                        "exit_code": None,
+                        "order": len(raw_tools),
+                    }
+                    call_map[str(call_id)] = entry
+                    response_calls.append(entry)
+                elif ptype in ("custom_tool_call_output", "function_call_output"):
+                    call_id = payload.get("call_id") or payload.get("id")
+                    entry = call_map.get(str(call_id)) if call_id is not None else None
+                    if entry is not None:
+                        output_val = payload.get("output")
+                        if output_val is None:
+                            output_val = payload.get("content")
+                        entry["output_text"] = _content_to_text(output_val)
+                        entry["completed_ms"] = ts
+            elif top_type == "event_msg":
+                ptype = payload.get("type")
+                if ptype == "item_completed":
+                    item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+                    itype = item.get("type")
+                    if itype == "CommandExecution":
+                        seq += 1
+                        start_ms = _ms_from_any(payload.get("started_at_ms")) or ts
+                        end_ms = _ms_from_any(payload.get("completed_at_ms")) or ts
+                        entry = {
+                            "name": "shell",
+                            "command": self._command_from_payload(item.get("command")),
+                            "output_text": _content_to_text(item.get("aggregated_output") if item.get("aggregated_output") is not None else item.get("output")),
+                            "created_ms": start_ms,
+                            "completed_ms": end_ms,
+                            "msg_index": seq,
+                            "state_status": item.get("status"),
+                            "exit_code": item.get("exit_code") if isinstance(item.get("exit_code"), int) and not isinstance(item.get("exit_code"), bool) else None,
+                            "order": len(raw_tools) + len(ce_tools),
+                        }
+                        ce_tools.append(entry)
+                    elif itype == "AgentMessage":
+                        text = item.get("text")
+                        if not isinstance(text, str):
+                            text = _content_to_text(item.get("content"))
+                        fallback_assistant.append({"msg_index": seq, "created_ms": ts, "text": text})
+                    elif itype == "UserMessage":
+                        text = _content_to_text(item.get("content"))
+                        if not text and isinstance(item.get("text"), str):
+                            text = item["text"]
+                        if text.strip():
+                            fallback_user.append({"msg_index": seq, "created_ms": ts, "text": text})
+                elif ptype in ("task_complete", "task_aborted", "turn_aborted"):
+                    completed = _ms_from_any(payload.get("completed_at")) or ts
+                    idle_events.append({
+                        "msg_index": seq,
+                        "created_ms": completed,
+                        "kind": "finished",
+                        "outcome": payload.get("status") or ptype,
+                    })
+                    last = payload.get("last_agent_message")
+                    if isinstance(last, str) and last.strip():
+                        last_agent_message = last.strip()
+                        last_agent_message_ts = completed
+            elif top_type in ("turn_context", "world_state"):
+                pass
+
+        if ce_tools:
+            raw_tools = ce_tools
+        else:
+            raw_tools = [c for c in response_calls if c.get("command") and (c.get("name", "").lower() in self.shell_tool_names or c.get("output_text"))]
+        if not assistant_texts and fallback_assistant:
+            assistant_texts = fallback_assistant
+        if not assistant_texts and last_agent_message:
+            assistant_texts = [{"msg_index": seq, "created_ms": last_agent_message_ts, "text": last_agent_message}]
+        if not user_messages and fallback_user:
+            user_messages = fallback_user
+        assistant_texts.sort(key=lambda a: (a.get("created_ms") or 0, a.get("msg_index") if isinstance(a.get("msg_index"), int) else 0))
+        tool_calls = self._build_tool_calls(raw_tools)
+        return ParsedTranscript(
+            session_id=session_id,
+            tool_calls=tool_calls,
+            assistant_texts=assistant_texts,
+            user_messages=user_messages,
+            idle_events=sorted(idle_events, key=lambda e: e.get("created_ms") or 0),
+            raw_keys=sorted(set(raw_keys)),
+        )
+
+    def _normalize_thread_history(self, data: dict) -> ParsedTranscript:
+        thread_id = data.get("thread_id") if isinstance(data.get("thread_id"), str) else None
+        raw_tools: List[dict] = []
+        assistant_texts: List[dict] = []
+        user_messages: List[dict] = []
+        idle_events: List[dict] = []
+        seq = 0
+        for row in data.get("items") or []:
+            if not isinstance(row, (list, tuple)) or len(row) < 6:
+                continue
+            item_json, item_type, _ordinal, created_at_ms, started_at_ms, completed_at_ms = row[:6]
+            try:
+                item = json.loads(item_json) if isinstance(item_json, str) else item_json
+            except Exception:
+                continue
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type") or item_type
+            seq += 1
+            if itype == "commandExecution":
+                start = _ms_from_any(started_at_ms) or _ms_from_any(created_at_ms)
+                end = _ms_from_any(completed_at_ms)
+                if end is None and start is not None and isinstance(item.get("durationMs"), (int, float)):
+                    end = start + int(item.get("durationMs"))
+                raw_tools.append({
+                    "name": "shell",
+                    "command": self._command_from_payload(item.get("command")),
+                    "output_text": _content_to_text(item.get("aggregatedOutput") if item.get("aggregatedOutput") is not None else item.get("aggregated_output")),
+                    "created_ms": start,
+                    "completed_ms": end,
+                    "msg_index": seq,
+                    "state_status": item.get("status"),
+                    "exit_code": item.get("exitCode") if isinstance(item.get("exitCode"), int) and not isinstance(item.get("exitCode"), bool) else None,
+                    "order": len(raw_tools),
+                })
+            elif itype == "agentMessage":
+                text = item.get("text")
+                if not isinstance(text, str):
+                    text = _content_to_text(item.get("content"))
+                if text.strip():
+                    assistant_texts.append({"msg_index": seq, "created_ms": _ms_from_any(created_at_ms), "text": text.strip()})
+            elif itype == "userMessage":
+                text = _content_to_text(item.get("content"))
+                if text.strip():
+                    user_messages.append({"msg_index": seq, "created_ms": _ms_from_any(created_at_ms), "text": text})
+        for row in data.get("turns") or []:
+            if not isinstance(row, (list, tuple)) or len(row) < 4:
+                continue
+            _turn_id, status, _started_at, completed_at = row[:4]
+            end = _ms_from_any(completed_at)
+            if end is not None:
+                idle_events.append({"msg_index": None, "created_ms": end, "kind": "finished", "outcome": status})
+        assistant_texts.sort(key=lambda a: (a.get("created_ms") or 0, a.get("msg_index") if isinstance(a.get("msg_index"), int) else 0))
+        return ParsedTranscript(
+            session_id=thread_id,
+            tool_calls=self._build_tool_calls(raw_tools),
+            assistant_texts=assistant_texts,
+            user_messages=user_messages,
+            idle_events=sorted(idle_events, key=lambda e: e.get("created_ms") or 0),
+            raw_keys=["codex_thread_history"],
+        )
+
+    # ---- scenario C hook verification -------------------------------------
+
+    def build_c_hook_probes(self, cfg: Any, cwork: str, fake_cli: str) -> Tuple[List[dict], dict]:
+        codex_home = self._codex_home(cfg)
+        hooks_path = cfg.hook_config or os.path.join(codex_home, "hooks.json")
+        script = cfg.hook_script or ""
+        detail: Dict[str, Any] = {"hooks_path": hooks_path, "hook_script": script, "source": "explicit"}
+        config_ok = False
+        if not script:
+            detail["source"] = "hooks_config"
+            try:
+                with open(hooks_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                hooks_obj = data.get("hooks") if isinstance(data, dict) else None
+                found_events = set()
+                scripts: List[str] = []
+                if isinstance(hooks_obj, dict):
+                    for event in ("PreToolUse", "PostToolUse"):
+                        entries = hooks_obj.get(event)
+                        if not isinstance(entries, list):
+                            continue
+                        for group in entries:
+                            if not isinstance(group, dict):
+                                continue
+                            group_hooks = group.get("hooks")
+                            if not isinstance(group_hooks, list):
+                                continue
+                            for handler in group_hooks:
+                                if not isinstance(handler, dict) or handler.get("type") != "command":
+                                    continue
+                                command = handler.get("command")
+                                if not isinstance(command, str) or "codex_am_inbox.py" not in command:
+                                    continue
+                                found_events.add(event)
+                                try:
+                                    tokens = shlex.split(command)
+                                except Exception:
+                                    tokens = command.split()
+                                for tok in tokens:
+                                    if tok.endswith("codex_am_inbox.py"):
+                                        path = tok if os.path.isabs(tok) else os.path.abspath(tok)
+                                        if path not in scripts:
+                                            scripts.append(path)
+                if scripts:
+                    script = scripts[0]
+                config_ok = {"PreToolUse", "PostToolUse"} <= found_events
+                detail["config_events_found"] = sorted(found_events)
+            except Exception as exc:
+                detail["config_error"] = f"{type(exc).__name__}: {exc}"
+        script_exists = bool(script and os.path.isfile(script))
+        verified = script_exists and (config_ok if detail["source"] == "hooks_config" else True)
+        detail.update({"hook_script": script, "config_verified": config_ok, "script_exists": script_exists, "verified": verified})
+        if not script:
+            return [], detail
+        common = {"cwd": cwork, "workspacePaths": [cwork]}
+        probes = [
+            {
+                "name": "PreToolUse",
+                "argv": [sys.executable, "-I", "-B", script],
+                "stdin": json.dumps({
+                    **common,
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "shell",
+                    "tool_input": {"command": "echo probe"},
+                }, ensure_ascii=False),
+                "env_extra": {"CODEX_AM_INBOX_CLI": fake_cli},
+            },
+            {
+                "name": "PostToolUse",
+                "argv": [sys.executable, "-I", "-B", script],
+                "stdin": json.dumps({
+                    **common,
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": "shell",
+                    "tool_input": {"command": "echo probe"},
+                    "tool_response": "probe",
+                }, ensure_ascii=False),
+                "env_extra": {"CODEX_AM_INBOX_CLI": fake_cli},
+            },
+        ]
+        return probes, detail
+
+
+class AgyAmInboxAdapter(Adapter):
+    """agy native hook adapter: PreInvocation + PreToolUse + Stop."""
+
+    mechanism_name = "agy-am-inbox"
+    plugin_id = "agy-am-inbox"
+    default_expected_events = ("BEFORE_REMIND|BEFORE_DEFER",)
+    default_forbidden_events = ("FAIL_OPEN_*",)
+    reminder_events = ("BEFORE_REMIND", "BEFORE_DEFER", "STOP_CONTINUE")
+    before_defer_event = "BEFORE_DEFER"
+    before_failopen_event = "FAIL_OPEN_*"
+    steer_err_event = "STEER_ERR"
+    shell_tool_names = {"run_command", "shell", "bash", "shell_command", "exec_command", "unified_exec", "command"}
+    terminal_statuses = ("finished", "dead", "idle")
+    c_mode = "hook-command"
+
+    @staticmethod
+    def extract_command(args: Any) -> str:
+        if isinstance(args, str):
+            return args
+        if not isinstance(args, dict):
+            return ""
+        for key in ("CommandLine", "command", "cmd", "script"):
+            value = args.get(key)
+            if isinstance(value, str):
+                return value
+            if isinstance(value, list) and value and all(isinstance(x, str) for x in value):
+                return "\n".join(value)
+        return ""
+
+    def _agy_root(self, cfg: Any) -> str:
+        root = getattr(cfg, "agy_root", "") or "~/.gemini/antigravity-cli"
+        return os.path.expanduser(root)
+
+    def export_transcript(self, runner: "E2ERunner", sid: str, workspace: str) -> Tuple[ParsedTranscript, dict]:
+        sess, _ = runner.snapshot_session(sid)
+        ses_id = (sess or {}).get("agent_session_id")
+        agy_root = self._agy_root(runner.cfg)
+        meta: Dict[str, Any] = {
+            "agent_session_id": ses_id,
+            "cwd": workspace,
+            "agy_root": agy_root,
+        }
+        if not ses_id:
+            raise RuntimeError("未找到会话 agent_session_id，无法读取 agy transcript")
+        logs_dir = os.path.join(agy_root, "brain", ses_id, ".system_generated", "logs")
+        transcript_path = None
+        for name in ("transcript_full.jsonl", "transcript.jsonl"):
+            candidate = os.path.join(logs_dir, name)
+            if os.path.isfile(candidate):
+                transcript_path = candidate
+                break
+        if transcript_path is None:
+            raise RuntimeError("未找到 agy transcript（brain/<id>/.system_generated/logs/transcript_full.jsonl）")
+        records: List[dict] = []
+        with open(transcript_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except Exception:
+                    continue
+                if isinstance(obj, dict):
+                    records.append(obj)
+        meta["transcript_source"] = "agy_transcript_full_jsonl"
+        meta["transcript_path"] = transcript_path
+        parsed = self.normalize_transcript({"kind": "agy_transcript", "session_id": ses_id, "records": records})
+        meta["parsed_session_id"] = parsed.session_id
+        return parsed, meta
+
+    def normalize_transcript(self, export_data: Any) -> ParsedTranscript:
+        if isinstance(export_data, dict) and isinstance(export_data.get("records"), list):
+            records = export_data["records"]
+            session_id = export_data.get("session_id") if isinstance(export_data.get("session_id"), str) else None
+        elif isinstance(export_data, list):
+            records = export_data
+            session_id = None
+        elif isinstance(export_data, dict) and isinstance(export_data.get("messages"), list):
+            return super().normalize_transcript(export_data)
+        else:
+            raise ValueError("agy transcript data is not a record list")
+
+        raw_tools: List[dict] = []
+        assistant_texts: List[dict] = []
+        user_messages: List[dict] = []
+        idle_events: List[dict] = []
+        pending_calls: List[dict] = []
+        raw_keys: List[str] = []
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            ptype = rec.get("type")
+            if isinstance(ptype, str):
+                raw_keys.append(ptype)
+            ts = _ms_from_any(rec.get("created_at")) or _ms_from_any(rec.get("created_ms"))
+            step_idx = rec.get("step_index")
+            if ptype == "USER_INPUT":
+                text = rec.get("content")
+                if not isinstance(text, str):
+                    text = _content_to_text(text)
+                if text.strip():
+                    user_messages.append({"msg_index": step_idx, "created_ms": ts, "text": text})
+            elif ptype == "PLANNER_RESPONSE":
+                pending_calls = []
+                text = rec.get("content")
+                if not isinstance(text, str):
+                    text = _content_to_text(text)
+                if text.strip():
+                    assistant_texts.append({"msg_index": step_idx, "created_ms": ts, "text": text.strip()})
+                tool_calls = rec.get("tool_calls") if isinstance(rec.get("tool_calls"), list) else []
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    name = str(tc.get("name") or "")
+                    args = tc.get("args")
+                    command = self.extract_command(args)
+                    entry = {
+                        "name": name,
+                        "command": command,
+                        "output_text": "",
+                        "created_ms": ts,
+                        "completed_ms": None,
+                        "msg_index": step_idx,
+                        "state_status": None,
+                        "exit_code": None,
+                        "order": len(raw_tools),
+                    }
+                    raw_tools.append(entry)
+                    pending_calls.append(entry)
+            elif ptype == "GENERIC":
+                text = rec.get("content")
+                if not isinstance(text, str):
+                    text = _content_to_text(text)
+                if pending_calls:
+                    entry = pending_calls.pop(0)
+                    entry["output_text"] = text or ""
+                    entry["completed_ms"] = ts
+                    entry["state_status"] = rec.get("status")
+                    ec = rec.get("exit_code")
+                    if isinstance(ec, int) and not isinstance(ec, bool):
+                        entry["exit_code"] = ec
+            elif ptype in ("SYSTEM_MESSAGE", "CHECKPOINT"):
+                continue
+        assistant_texts.sort(key=lambda a: (a.get("created_ms") or 0, a.get("msg_index") if isinstance(a.get("msg_index"), int) else 0))
+        return ParsedTranscript(
+            session_id=session_id,
+            tool_calls=self._build_tool_calls(raw_tools),
+            assistant_texts=assistant_texts,
+            user_messages=user_messages,
+            idle_events=sorted(idle_events, key=lambda e: e.get("created_ms") or 0),
+            raw_keys=sorted(set(raw_keys)),
+        )
+
+    # ---- scenario C hook verification -------------------------------------
+
+    def build_c_hook_probes(self, cfg: Any, cwork: str, fake_cli: str) -> Tuple[List[dict], dict]:
+        default_dir = os.path.expanduser("~/.gemini/config/plugins/agy-am-inbox")
+        hooks_path = cfg.hook_config or os.path.join(default_dir, "hooks.json")
+        script = cfg.hook_script or ""
+        detail: Dict[str, Any] = {"hooks_path": hooks_path, "hook_script": script, "source": "explicit"}
+        config_ok = False
+        if not script:
+            detail["source"] = "plugin_hooks_config"
+            try:
+                with open(hooks_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                entry = data.get("agy-am-inbox") if isinstance(data, dict) else None
+                if isinstance(entry, dict):
+                    events = {name for name in ("PreInvocation", "PreToolUse", "Stop") if isinstance(entry.get(name), list) and entry.get(name)}
+                    commands_ok = False
+                    plugin_root = os.path.dirname(os.path.abspath(hooks_path))
+                    candidate_scripts: List[str] = []
+                    for event in ("PreInvocation", "PreToolUse", "Stop"):
+                        handlers = entry.get(event)
+                        if not isinstance(handlers, list):
+                            continue
+                        stack = list(handlers)
+                        while stack:
+                            node = stack.pop()
+                            if isinstance(node, dict):
+                                cmd = node.get("command")
+                                if isinstance(cmd, str) and "agy_am_inbox.py" in cmd:
+                                    commands_ok = True
+                                    try:
+                                        tokens = shlex.split(cmd)
+                                    except Exception:
+                                        tokens = cmd.split()
+                                    for tok in tokens:
+                                        if tok.endswith("agy_am_inbox.py"):
+                                            path = tok if os.path.isabs(tok) else os.path.abspath(os.path.join(plugin_root, tok))
+                                            if path not in candidate_scripts:
+                                                candidate_scripts.append(path)
+                                for value in node.values():
+                                    if isinstance(value, (dict, list)):
+                                        stack.append(value)
+                            elif isinstance(node, list):
+                                stack.extend(node)
+                    if candidate_scripts:
+                        script = candidate_scripts[0]
+                    else:
+                        sibling = os.path.join(plugin_root, "agy_am_inbox.py")
+                        if os.path.isfile(sibling):
+                            script = sibling
+                    config_ok = bool(entry.get("enabled") is True and events == {"PreInvocation", "PreToolUse", "Stop"} and commands_ok)
+                    detail["config_events_found"] = sorted(events)
+            except Exception as exc:
+                detail["config_error"] = f"{type(exc).__name__}: {exc}"
+        script_exists = bool(script and os.path.isfile(script))
+        verified = script_exists and (config_ok if detail["source"] == "plugin_hooks_config" else True)
+        detail.update({"hook_script": script, "config_verified": config_ok, "script_exists": script_exists, "verified": verified})
+        if not script:
+            return [], detail
+        common = {
+            "conversationId": "local-probe-conversation",
+            "workspacePaths": [cwork],
+            "transcriptPath": "",
+            "artifactDirectoryPath": "",
+            "modelName": "probe",
+            "lastUserInput": "probe",
+            "cwd": cwork,
+        }
+        probes = [
+            {
+                "name": "PreInvocation",
+                "argv": [sys.executable, "-I", "-B", script],
+                "stdin": json.dumps({
+                    **common,
+                    "hookEventName": "PreInvocation",
+                    "invocationNum": 0,
+                    "initialNumSteps": 0,
+                }, ensure_ascii=False),
+                "env_extra": {"AGY_AM_INBOX_CLI": fake_cli},
+            },
+            {
+                "name": "PreToolUse",
+                "argv": [sys.executable, "-I", "-B", script],
+                "stdin": json.dumps({
+                    **common,
+                    "hookEventName": "PreToolUse",
+                    "stepIdx": 0,
+                    "toolCall": {"id": "probe-call", "name": "run_command", "args": {"CommandLine": "echo probe"}},
+                }, ensure_ascii=False),
+                "env_extra": {"AGY_AM_INBOX_CLI": fake_cli},
+            },
+        ]
+        return probes, detail
 
 
 # ---------------------------------------------------------------------------
@@ -1111,16 +2033,28 @@ def evaluate_busy_run(data: BusyRunData, adapter: Adapter) -> dict:
     debug_codes: Dict[str, int] = {}
     for e in events:
         debug_codes[e.code] = debug_codes.get(e.code, 0) + 1
-    missing_debug = [code for code in data.expected_debug_events if debug_codes.get(code, 0) < 1]
-    forbidden_seen = [code for code in data.forbidden_debug_events if debug_codes.get(code, 0) > 0]
+    all_codes = list(debug_codes.keys())
+    missing_debug = [expr for expr in data.expected_debug_events if not _event_expr_matches(expr, all_codes)]
+    forbidden_seen = [
+        pattern for pattern in data.forbidden_debug_events
+        if any(_event_pattern_matches(pattern, code) for code in all_codes)
+    ]
     checks["debug_expected_events"] = not missing_debug
     checks["debug_no_forbidden_events"] = not forbidden_seen
     detail["debug_codes"] = debug_codes
     detail["debug_missing"] = missing_debug
     detail["debug_forbidden_seen"] = forbidden_seen
-    detail["before_defer_seen"] = debug_codes.get(adapter.before_defer_event, 0) > 0
-    detail["before_defer_count"] = debug_codes.get(adapter.before_defer_event, 0)
-    detail["before_failopen_count"] = debug_codes.get(adapter.before_failopen_event, 0)
+    before_defer_count = sum(
+        1 for code, count in debug_codes.items()
+        if _event_pattern_matches(adapter.before_defer_event, code) for _ in range(count)
+    )
+    before_failopen_count = sum(
+        1 for code, count in debug_codes.items()
+        if _event_pattern_matches(adapter.before_failopen_event, code) for _ in range(count)
+    )
+    detail["before_defer_seen"] = before_defer_count > 0
+    detail["before_defer_count"] = before_defer_count
+    detail["before_failopen_count"] = before_failopen_count
 
     # --- immediate & backlog sampling --------------------------------------
     checks["immediate_pending_expected_working"] = bool(
@@ -1304,16 +2238,16 @@ def evaluate_busy_run(data: BusyRunData, adapter: Adapter) -> dict:
     checks["debug_empty_after_clear"] = bool(empty_after_clear) and zero_ms is not None
     detail["empty_events_after_clear"] = len(empty_after_clear)
 
-    reminder_codes = set(data.expected_debug_events) | set(adapter.reminder_events) | {
+    reminder_codes = list(data.expected_debug_events) + list(adapter.reminder_events) + [
         adapter.before_defer_event,
         adapter.before_failopen_event,
         adapter.steer_err_event,
-    }
+    ]
     reminder_after_clear = [
         e for e in events
         if drain_complete_ms is not None
         and e.t_ms >= drain_complete_ms
-        and e.code in reminder_codes
+        and any(_event_expr_matches(expr, [e.code]) for expr in reminder_codes if expr)
     ]
     checks["no_reminder_or_defer_after_clear"] = not reminder_after_clear and drain_complete_ms is not None
     detail["events_after_clear"] = [
@@ -1420,21 +2354,21 @@ def evaluate_busy_run(data: BusyRunData, adapter: Adapter) -> dict:
 @dataclass
 class Config:
     scenarios: List[str]
-    mechanism: str = "opencode-am-inbox"
-    base_profile: str = "ds-auto-go"
+    mechanism: Optional[str] = None
+    base_profile: Optional[str] = None
     debug_profile: str = ""
-    debug_env: str = "OPENCODE_AM_INBOX_DEBUG"
+    debug_env: Optional[str] = None
     debug_env_value: str = "1"
-    debug_log: str = DEFAULT_DEBUG_LOG
-    expected_debug_events: List[str] = field(default_factory=lambda: ["AFTER_APPEND", "STEER_SENT"])
-    forbidden_debug_events: List[str] = field(default_factory=lambda: ["STEER_ERR"])
-    empty_debug_event: str = "EMPTY"
+    debug_log: Optional[str] = None
+    expected_debug_events: Optional[List[str]] = None
+    forbidden_debug_events: Optional[List[str]] = None
+    empty_debug_event: Optional[str] = None
     receive_regex: Optional[str] = None
     task_steps: int = 14
     done_marker: str = "E2E-A-DONE"
     stop_marker: str = "STOPPED_BY_DIRECTIVE"
     a_repeat: int = 3
-    footer: str = DEFAULT_FOOTER
+    footer: Optional[str] = None
     output_dir: str = ""
     work_root_base: str = "/tmp/opencode"
     footer_timeout: float = 90.0
@@ -1446,20 +2380,53 @@ class Config:
     c_timeout: float = 120.0
     sample_interval: float = 0.25
     cleanup_timeout: float = 20.0
-    agent_tool: str = "opencode"
+    agent_tool: Optional[str] = None
     group: str = "agent-scheduler"
     from_name: Optional[str] = None
-    plugin_id: str = "opencode-am-inbox"
-    plugin_log: str = DEFAULT_PLUGIN_LOG
+    plugin_id: Optional[str] = None
+    plugin_log: Optional[str] = None
     opencode_bin: str = "opencode"
     agent_manager_bin: str = "agent-manager"
     agent_manager_cli_bin: str = "agent-manager-cli"
+    codex_home: str = ""
+    agy_root: str = ""
+    hook_script: str = ""
+    hook_config: str = ""
     dry_run: bool = False
     adapter_path: Optional[str] = None
     run_id: str = ""
     name_prefix: str = ""
 
     def normalized(self) -> "Config":
+        self.mechanism = resolve_mechanism(self.mechanism, self.agent_tool)
+        defaults = mechanism_defaults(self.mechanism)
+        if not self.agent_tool:
+            self.agent_tool = defaults["agent_tool"]
+        self.agent_tool = normalize_agent_tool(self.agent_tool) or defaults["agent_tool"]
+        if self.base_profile is None:
+            self.base_profile = defaults["base_profile"]
+        if self.debug_env is None:
+            self.debug_env = defaults["debug_env"]
+        if self.debug_env_value is None:
+            self.debug_env_value = defaults["debug_env_value"]
+        if self.debug_log is None:
+            self.debug_log = defaults["debug_log"]
+        if self.expected_debug_events is None:
+            self.expected_debug_events = list(defaults["expected_debug_events"])
+        else:
+            self.expected_debug_events = list(self.expected_debug_events)
+        if self.forbidden_debug_events is None:
+            self.forbidden_debug_events = list(defaults["forbidden_debug_events"])
+        else:
+            self.forbidden_debug_events = list(self.forbidden_debug_events)
+        if self.empty_debug_event is None:
+            self.empty_debug_event = defaults["empty_debug_event"]
+        if self.footer is None:
+            self.footer = defaults["footer"]
+        if self.plugin_id is None:
+            self.plugin_id = defaults["plugin_id"]
+        if self.plugin_log is None:
+            self.plugin_log = defaults["plugin_log"]
         if not self.run_id:
             stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
             self.run_id = f"{stamp}-{random.randrange(16**4):04x}"
@@ -1470,10 +2437,26 @@ class Config:
             self.name_prefix = f"msg-e2e-{short}"
         self.debug_log = os.path.expanduser(self.debug_log)
         self.plugin_log = os.path.expanduser(self.plugin_log)
+        if not self.codex_home:
+            self.codex_home = os.environ.get("CODEX_HOME") or "~/.codex"
+        self.codex_home = os.path.expanduser(self.codex_home)
+        if not self.agy_root:
+            self.agy_root = "~/.gemini/antigravity-cli"
+        self.agy_root = os.path.expanduser(self.agy_root)
+        self.hook_script = os.path.expanduser(self.hook_script) if self.hook_script else ""
+        self.hook_config = os.path.expanduser(self.hook_config) if self.hook_config else ""
         if not self.output_dir:
             self.output_dir = os.path.join(self.work_root_base, f"agent-message-e2e-evidence-{self.run_id}")
         self.output_dir = os.path.expanduser(self.output_dir)
         return self
+
+
+class _HelpFormatter(argparse.ArgumentDefaultsHelpFormatter):
+    def _get_help_string(self, action: argparse.Action) -> str:
+        help_text = action.help or ""
+        if action.default is None or action.default is argparse.SUPPRESS:
+            return help_text
+        return super()._get_help_string(action)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1481,29 +2464,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="strict_e2e.py",
         description=(
             "严格 Agent 消息机制 E2E 工具（Python3 标准库）。默认适配 OpenCode + Agent Manager + "
-            "opencode-am-inbox；核心判据：长轮次 working 中发送的消息必须在轮次结束前 receive 排空，"
-            "idle 后原生投递兜底一律 FAIL。"
+            "opencode-am-inbox；内置适配 codex-am-inbox 与 agy-am-inbox；核心判据：长轮次 working 中"
+            "发送的消息必须在轮次结束前 receive 排空，idle 后原生投递兜底一律 FAIL。"
         ),
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_HelpFormatter,
     )
     p.add_argument("--scenario", action="append", choices=["A", "B", "C"], dest="scenarios",
                    help="选择场景，可重复；缺省执行 A,B,C")
-    p.add_argument("--mechanism", default="opencode-am-inbox", help="机制名（记录/适配器用）")
-    p.add_argument("--base-profile", default="ds-auto-go", help="复制配置的 AM base profile")
+    p.add_argument("--mechanism", default=None,
+                   help="机制名：opencode-am-inbox（默认）/codex-am-inbox/agy-am-inbox（缺省按 --agent-tool 自动选择）")
+    p.add_argument("--base-profile", default=None,
+                   help="复制配置的 AM base profile（OpenCode 默认 ds-auto-go；codex/agy 默认不使用 base profile）")
     p.add_argument("--debug-profile", default="", help="临时 debug profile 名（缺省自动生成唯一名）")
-    p.add_argument("--debug-env", default="OPENCODE_AM_INBOX_DEBUG", help="追加到临时 profile 的 debug 环境变量名")
+    p.add_argument("--debug-env", default=None,
+                   help="追加到临时 profile 的 debug 环境变量名（按机制默认：OPENCODE/CODEX/AGY_AM_INBOX_DEBUG）")
     p.add_argument("--debug-env-value", default="1", help="debug 环境变量值")
-    p.add_argument("--debug-log", default=DEFAULT_DEBUG_LOG, help="机制 debug 日志路径")
-    p.add_argument("--expected-debug-events", default="AFTER_APPEND,STEER_SENT",
-                   help="逗号分隔的必需 debug 事件码")
-    p.add_argument("--forbidden-debug-events", default="STEER_ERR", help="逗号分隔的禁止 debug 事件码")
-    p.add_argument("--empty-debug-event", default="EMPTY", help="队列清零后的 debug 事件码")
+    p.add_argument("--debug-log", default=None, help="机制 debug 日志路径（按机制默认）")
+    p.add_argument("--expected-debug-events", default=None,
+                   help="逗号分隔的必需 debug 事件表达式；| 表示任一，* 为前缀通配（按机制默认）")
+    p.add_argument("--forbidden-debug-events", default=None, help="逗号分隔的禁止 debug 事件表达式（按机制默认）")
+    p.add_argument("--empty-debug-event", default=None, help="队列清零后的 debug 事件码（按机制默认 EMPTY）")
     p.add_argument("--receive-regex", default="", help="可选的 receive 命令正则（缺省使用内置 receive 识别）")
     p.add_argument("--task-steps", type=int, default=14, help="只读任务步数（严格规则 12–18）")
     p.add_argument("--done-marker", default="E2E-A-DONE", help="场景 A 完成标记")
     p.add_argument("--stop-marker", default="STOPPED_BY_DIRECTIVE", help="场景 B 提前终止标记")
     p.add_argument("--a-repeat", type=int, default=3, help="场景 A 干净复跑次数（严格规则要求 >=3）")
-    p.add_argument("--footer", default=DEFAULT_FOOTER, help="等待的精确会话 footer")
+    p.add_argument("--footer", default=None, help="等待的精确会话 footer（按机制默认）")
     p.add_argument("--output-dir", default="", help="证据输出目录")
     p.add_argument("--work-root-base", default="/tmp/opencode", help="隔离临时目录父目录")
     p.add_argument("--footer-timeout", type=float, default=90.0, help="等待 footer 超时（秒）")
@@ -1512,17 +2498,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--probe-timeout", type=float, default=5.0, help="只读 snapshot/inbox-count 调用超时（秒）")
     p.add_argument("--send-timeout", type=float, default=30.0, help="send 调用超时（秒）")
     p.add_argument("--export-timeout", type=float, default=30.0, help="transcript export 超时（秒）")
-    p.add_argument("--c-timeout", type=float, default=120.0, help="场景 C standalone 探针超时（秒）")
+    p.add_argument("--c-timeout", type=float, default=120.0, help="场景 C 探针超时（秒）")
     p.add_argument("--sample-interval", type=float, default=0.25, help="pending/status 采样间隔（秒）")
     p.add_argument("--cleanup-timeout", type=float, default=20.0, help="清理命令超时（秒）")
-    p.add_argument("--agent-tool", default="opencode", help="spawn 的 --tool")
+    p.add_argument("--agent-tool", default=None,
+                   help="spawn 的 --tool；codex/agy（或 antigravity）缺省自动选择对应机制，agy 规范化为 antigravity")
     p.add_argument("--group", default="agent-scheduler", help="spawn 的 --group")
     p.add_argument("--from-name", default="", help="可选：agent-manager send 的 --from 名称")
-    p.add_argument("--plugin-id", default="opencode-am-inbox", help="场景 C 校验插件加载日志的标识")
-    p.add_argument("--plugin-log", default=DEFAULT_PLUGIN_LOG, help="OpenCode 运行日志路径（场景 C）")
+    p.add_argument("--plugin-id", default=None, help="OpenCode 场景 C 插件加载标识（按机制默认）")
+    p.add_argument("--plugin-log", default=None, help="OpenCode 运行日志路径（场景 C，按机制默认）")
     p.add_argument("--opencode-bin", default="opencode", help="opencode 可执行文件")
     p.add_argument("--agent-manager-bin", default="agent-manager", help="agent-manager 可执行文件")
     p.add_argument("--agent-manager-cli-bin", default="agent-manager-cli", help="agent-manager-cli 可执行文件")
+    p.add_argument("--codex-home", default="", help="Codex 数据根（默认 $CODEX_HOME 或 ~/.codex；用于 hook C 校验与 transcript）")
+    p.add_argument("--agy-root", default="", help="agy 运行数据根（默认 ~/.gemini/antigravity-cli；用于 transcript）")
+    p.add_argument("--hook-script", default="", help="显式 hook 脚本路径（覆盖 codex/agy 场景 C 的配置发现）")
+    p.add_argument("--hook-config", default="", help="显式 hooks.json 路径（覆盖 codex/agy 场景 C 的默认配置路径）")
     p.add_argument("--adapter-path", default="", help="替换适配器 Python 文件（暴露 get_adapter(config)）")
     p.add_argument("--dry-run", action="store_true", help="只校验配置并打印执行计划，不调用任何外部命令/不落盘")
     p.add_argument("--self-test", action="store_true", help="运行内置假数据/假 runner 自测并退出")
@@ -1535,6 +2526,12 @@ def config_from_args(args: argparse.Namespace) -> Config:
     seen = set()
     scenarios = [s for s in scenarios if not (s in seen or seen.add(s))]
     split_csv = lambda s: [x.strip() for x in (s or "").split(",") if x.strip()]
+
+    def optional_csv(value: Optional[str]) -> Optional[List[str]]:
+        if value is None:
+            return None
+        return split_csv(value)
+
     cfg = Config(
         scenarios=scenarios,
         mechanism=args.mechanism,
@@ -1543,8 +2540,8 @@ def config_from_args(args: argparse.Namespace) -> Config:
         debug_env=args.debug_env,
         debug_env_value=args.debug_env_value,
         debug_log=args.debug_log,
-        expected_debug_events=split_csv(args.expected_debug_events),
-        forbidden_debug_events=split_csv(args.forbidden_debug_events),
+        expected_debug_events=optional_csv(args.expected_debug_events),
+        forbidden_debug_events=optional_csv(args.forbidden_debug_events),
         empty_debug_event=args.empty_debug_event,
         receive_regex=args.receive_regex or None,
         task_steps=args.task_steps,
@@ -1571,6 +2568,10 @@ def config_from_args(args: argparse.Namespace) -> Config:
         opencode_bin=args.opencode_bin,
         agent_manager_bin=args.agent_manager_bin,
         agent_manager_cli_bin=args.agent_manager_cli_bin,
+        codex_home=args.codex_home,
+        agy_root=args.agy_root,
+        hook_script=args.hook_script,
+        hook_config=args.hook_config,
         dry_run=args.dry_run,
         adapter_path=args.adapter_path or None,
     )
@@ -1583,13 +2584,18 @@ def config_from_args(args: argparse.Namespace) -> Config:
         raise SystemExit("配置错误：场景 A 严格规则要求 --a-repeat >= 3（连续 3/3 PASS）")
     if cfg.sample_interval < 0.05:
         raise SystemExit("配置错误：--sample-interval 必须 >= 0.05 秒")
-    if cfg.debug_profile == cfg.base_profile:
+    if cfg.base_profile and cfg.debug_profile == cfg.base_profile:
         raise SystemExit("配置错误：--debug-profile 不能等于 --base-profile（禁止覆盖 base profile）")
     return cfg
 
 
 def load_adapter(cfg: Config) -> Adapter:
     if not cfg.adapter_path:
+        mechanism = cfg.mechanism or resolve_mechanism(cfg.mechanism, cfg.agent_tool)
+        if mechanism == "codex-am-inbox":
+            return CodexAmInboxAdapter(cfg)
+        if mechanism == "agy-am-inbox":
+            return AgyAmInboxAdapter(cfg)
         return OpenCodeAmInboxAdapter(cfg)
     path = os.path.abspath(os.path.expanduser(cfg.adapter_path))
     spec = importlib.util.spec_from_file_location("agent_message_e2e_custom_adapter", path)
@@ -1768,16 +2774,21 @@ class E2ERunner:
         existing = self.env_profile_names()
         if self.cfg.debug_profile in existing:
             raise RuntimeError(f"临时 debug profile 已存在，拒绝覆盖：{self.cfg.debug_profile}")
-        base_vars = self.read_profile_vars(self.cfg.base_profile)
+        base_vars = self.read_profile_vars(self.cfg.base_profile) if self.cfg.base_profile else {}
         new_vars = dict(base_vars)
         new_vars[self.cfg.debug_env] = self.cfg.debug_env_value
         argv = [self.cfg.agent_manager_bin, "env", "set", self.cfg.debug_profile] + [
             f"{k}={v}" for k, v in sorted(new_vars.items())
         ]
         # Never log/profile values in argv/evidence.
+        source_desc = (
+            f"<{len(new_vars)} vars copied from {self.cfg.base_profile} (values redacted)>"
+            if self.cfg.base_profile
+            else f"<{len(new_vars)} vars created without base profile (values redacted)>"
+        )
         display = [
             self.cfg.agent_manager_bin, "env", "set", self.cfg.debug_profile,
-            f"<{len(new_vars)} vars copied from {self.cfg.base_profile} (values redacted)>",
+            source_desc,
         ]
         self.profile_attempted = True
         res = self.runner.run(argv, timeout=self.cfg.probe_timeout, log_argv=display)
@@ -1931,56 +2942,7 @@ class E2ERunner:
     # ---- transcript export ------------------------------------------------
 
     def export_transcript(self, sid: str, workspace: str) -> Tuple[ParsedTranscript, dict]:
-        sess, _ = self.snapshot_session(sid)
-        ses_id = (sess or {}).get("agent_session_id")
-        meta: Dict[str, Any] = {"agent_session_id": ses_id, "cwd": workspace}
-        if not ses_id:
-            try:
-                listed = self.runner.run(
-                    [self.cfg.opencode_bin, "session", "list", "--format", "json"],
-                    cwd=workspace,
-                    timeout=self.cfg.export_timeout,
-                )
-                if listed.ok:
-                    arr = json.loads(listed.stdout)
-                    if isinstance(arr, list):
-                        candidates = []
-                        for item in arr:
-                            if not isinstance(item, dict):
-                                continue
-                            loc = item.get("directory") or ((item.get("location") or {}).get("directory"))
-                            if loc == workspace:
-                                candidates.append(item)
-                        if not candidates and arr:
-                            candidates = arr[:1]
-                        for c in candidates:
-                            for key in ("id", "session_id", "sessionId"):
-                                if isinstance(c.get(key), str):
-                                    ses_id = c[key]
-                                    break
-                            if ses_id:
-                                break
-            except Exception as exc:
-                meta["list_error"] = f"{type(exc).__name__}: {exc}"
-        if not ses_id:
-            raise RuntimeError("未找到会话 agent_session_id，无法 export transcript")
-        meta["agent_session_id"] = ses_id
-        res = self.runner.run(
-            [self.cfg.opencode_bin, "session", "export", ses_id],
-            cwd=workspace,
-            timeout=self.cfg.export_timeout,
-        )
-        meta["export_rc"] = res.rc
-        meta["export_timed_out"] = res.timed_out
-        if not res.ok:
-            raise RuntimeError(f"opencode session export 失败 rc={res.rc} timed_out={res.timed_out}")
-        try:
-            data = json.loads(res.stdout)
-        except Exception as exc:
-            raise RuntimeError(f"opencode session export 返回非 JSON: {type(exc).__name__}") from None
-        parsed = self.adapter.normalize_transcript(data)
-        meta["parsed_session_id"] = parsed.session_id
-        return parsed, meta
+        return self.adapter.export_transcript(self, sid, workspace)
 
     # ---- busy scenarios A/B -----------------------------------------------
 
@@ -2095,7 +3057,7 @@ class E2ERunner:
             while time.monotonic() < deadline:
                 sess, _ = self.snapshot_session(sid)
                 status = (sess or {}).get("status")
-                if status in ("finished", "dead"):
+                if self.adapter.is_terminal_status(status):
                     finished_ms = now_ms()
                     break
                 time.sleep(0.4)
@@ -2194,6 +3156,8 @@ class E2ERunner:
     # ---- scenario C -------------------------------------------------------
 
     def run_scenario_c(self) -> dict:
+        if self.adapter.c_mode == "hook-command":
+            return self.run_scenario_c_hook()
         started_ms = now_ms()
         tag = "C"
         tag_dir = self.run_dir(tag)
@@ -2239,7 +3203,7 @@ class E2ERunner:
                 f.write(f"printf 'called %s\\n' \"$*\" >> {shlex.quote(marker)}\n")
                 f.write("exit 1\n")
             os.chmod(fake_cli, 0o700)
-            base_vars = self.read_profile_vars(self.cfg.base_profile)
+            base_vars = self.read_profile_vars(self.cfg.base_profile) if self.cfg.base_profile else {}
             env = os.environ.copy()
             for key in (
                 "AGENT_MANAGER_SESSION_ID",
@@ -2326,6 +3290,136 @@ class E2ERunner:
         except Exception as exc:
             errors.append(f"{type(exc).__name__}: {exc}")
             report["checks"]["no_timeout"] = not probe_timed_out
+        report = _finalize_verdict(report)
+        self.write_scenario_evidence(tag, report, None, None, None, None)
+        return report
+
+    def run_scenario_c_hook(self) -> dict:
+        started_ms = now_ms()
+        tag = "C"
+        errors: List[str] = []
+        cwork = os.path.join(self.work_root or self.cfg.work_root_base, "C", "workspace")
+        os.makedirs(cwork, exist_ok=True)
+        report: dict = {
+            "tag": tag,
+            "kind": "C",
+            "core_criterion": CORE_ACCEPTANCE,
+            "started_ms": started_ms,
+            "started_at": ms_to_iso(started_ms),
+            "checks": {
+                "probe_rc_zero": False,
+                "probe_expected_output": False,
+                "hook_installed_verified": False,
+                "no_plugin_error_logged": False,
+                "fake_cli_not_called": False,
+                "no_debug_log_written": False,
+                "no_leftover_standalone_process": False,
+                "no_timeout": False,
+                "cleanup_ok": False,
+            },
+            "checks_detail": {},
+            "errors": errors,
+            "metadata": {
+                "mechanism": self.adapter.mechanism_name,
+                "workspace": cwork,
+                "c_mode": self.adapter.c_mode,
+            },
+        }
+        fake_cli = os.path.join(cwork, "fake-am-cli.sh")
+        marker = os.path.join(cwork, "fake_cli_called.marker")
+        debug_size_before = file_size(self.cfg.debug_log)
+        debug_existed_before = os.path.exists(self.cfg.debug_log)
+        try:
+            self.log("C: 构建非 AM 零侵入 hook 探针（不启动 Codex/agy 会话）")
+            os.makedirs(cwork, exist_ok=True)
+            with open(fake_cli, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+                f.write(f"printf 'called %s\\n' \"$*\" >> {shlex.quote(marker)}\n")
+                f.write("exit 1\n")
+            os.chmod(fake_cli, 0o700)
+            base_vars = self.read_profile_vars(self.cfg.base_profile) if self.cfg.base_profile else {}
+            base_env = os.environ.copy()
+            for key in ("AGENT_MANAGER_SESSION_ID", "AGENT_MANAGER_CLI_CALLER_ID", "AM_SESSION_ID"):
+                base_env.pop(key, None)
+            base_env.update(base_vars)
+            base_env[self.cfg.debug_env] = self.cfg.debug_env_value
+            for key in ("AGENT_MANAGER_SESSION_ID", "AGENT_MANAGER_CLI_CALLER_ID", "AM_SESSION_ID"):
+                base_env.pop(key, None)
+            probes, verification = self.adapter.build_c_hook_probes(self.cfg, cwork, fake_cli)
+            results: List[dict] = []
+            if probes:
+                for probe in probes:
+                    env = base_env.copy()
+                    env.update(probe.get("env_extra") or {})
+                    res = self.runner.run(
+                        probe["argv"],
+                        cwd=cwork,
+                        env=env,
+                        timeout=self.cfg.c_timeout,
+                        stdin_text=probe.get("stdin", ""),
+                    )
+                    results.append({
+                        "name": probe.get("name"),
+                        "rc": res.rc,
+                        "timed_out": res.timed_out,
+                        "stdout": res.stdout or "",
+                        "stderr": res.stderr or "",
+                    })
+            marker_exists = os.path.exists(marker) and (file_size(marker) or 0) > 0
+            marker_content = ""
+            if os.path.exists(marker):
+                try:
+                    with open(marker, "r", encoding="utf-8", errors="replace") as mf:
+                        marker_content = mf.read()[:300]
+                except Exception:
+                    pass
+            debug_size_after = file_size(self.cfg.debug_log)
+            debug_unchanged = (
+                (not debug_existed_before and debug_size_after is None)
+                or (debug_existed_before and debug_size_after == debug_size_before)
+            )
+            reap = reap_processes_under(cwork)
+            leftover = bool(reap.get("remaining"))
+            checks = report["checks"]
+            checks["probe_rc_zero"] = bool(results) and all(r["rc"] == 0 and not r["timed_out"] for r in results)
+            checks["probe_expected_output"] = bool(results) and all((r["stdout"] or "").strip() == "" for r in results)
+            checks["hook_installed_verified"] = bool(verification.get("verified"))
+            checks["no_plugin_error_logged"] = bool(results) and all(
+                not re.search(r"\b(ERROR|FATAL)\b|Error:", r["stderr"] or "") for r in results
+            )
+            checks["fake_cli_not_called"] = not marker_exists
+            checks["no_debug_log_written"] = debug_unchanged
+            checks["no_leftover_standalone_process"] = not leftover
+            checks["no_timeout"] = bool(results) and not any(r["timed_out"] for r in results)
+            report["checks_detail"] = {
+                "hook_verification": verification,
+                "probes": [
+                    {
+                        "name": r["name"],
+                        "rc": r["rc"],
+                        "timed_out": r["timed_out"],
+                        "stdout": sanitize_text(r["stdout"], 1000),
+                        "stderr": sanitize_text(r["stderr"], 1000),
+                    }
+                    for r in results
+                ],
+                "env_keys_removed": ["AGENT_MANAGER_SESSION_ID", "AGENT_MANAGER_CLI_CALLER_ID", "AM_SESSION_ID"],
+                "debug_log_existed_before": debug_existed_before,
+                "debug_log_size_before": debug_size_before,
+                "debug_log_size_after": debug_size_after,
+                "marker_exists": marker_exists,
+                "marker_content": sanitize_text(marker_content, 300),
+                "leftover_processes": reap.get("found", []),
+                "reaped_pids": reap.get("terminated_pids", []),
+            }
+            report["metadata"].update({
+                "fake_cli": fake_cli,
+                "marker": marker,
+                "probe_names": [p.get("name") for p in probes],
+            })
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+            report["checks"]["no_timeout"] = False
         report = _finalize_verdict(report)
         self.write_scenario_evidence(tag, report, None, None, None, None)
         return report
@@ -2597,18 +3691,33 @@ class E2ERunner:
 
 def print_dry_run(cfg: Config, adapter: Adapter) -> int:
     print("[dry-run] 未调用任何外部命令，未创建/修改任何文件")
-    print(f"mechanism={adapter.mechanism_name} base_profile={cfg.base_profile} debug_profile={cfg.debug_profile}")
+    print(
+        f"mechanism={adapter.mechanism_name} adapter={adapter.__class__.__name__} agent_tool={cfg.agent_tool} "
+        f"base_profile={cfg.base_profile or '<none>'} debug_profile={cfg.debug_profile}"
+    )
     print(f"scenarios={','.join(cfg.scenarios)} a_repeat={cfg.a_repeat} task_steps={cfg.task_steps} sample_interval={cfg.sample_interval}s")
-    print(f"debug_env={cfg.debug_env}={cfg.debug_env_value} debug_log={cfg.debug_log} plugin_id={adapter.plugin_id}")
+    print(
+        f"debug_env={cfg.debug_env}={cfg.debug_env_value} debug_log={cfg.debug_log} plugin_id={adapter.plugin_id} "
+        f"c_mode={adapter.c_mode} terminal_statuses={','.join(adapter.terminal_statuses)}"
+    )
     print(f"expected_debug_events={','.join(cfg.expected_debug_events)} forbidden={','.join(cfg.forbidden_debug_events)} empty_event={cfg.empty_debug_event}")
     print(f"footer={cfg.footer!r}")
+    if adapter.c_mode == "hook-command":
+        print(f"codex_home={cfg.codex_home} agy_root={cfg.agy_root} hook_script={cfg.hook_script or '<discover>'} hook_config={cfg.hook_config or '<discover>'}")
     print(f"output_dir={cfg.output_dir} work_root_base={cfg.work_root_base}")
     print(f"core_criterion={CORE_ACCEPTANCE}")
     print("计划：")
-    print(f"  1) agent-manager env show {cfg.base_profile} --json 程序化复制 vars（不打印值）→ env set {cfg.debug_profile} 追加 {cfg.debug_env}")
-    print(f"  2) 场景 A 连续 {cfg.a_repeat} 次独立会话：footer→任务(working+pending=0)→连发 3 条→即时采样→高频 snapshot+inbox-count→debug 事件→session export→硬断言")
+    if cfg.base_profile:
+        profile_line = f"  1) agent-manager env show {cfg.base_profile} --json 程序化复制 vars（不打印值）→ env set {cfg.debug_profile} 追加 {cfg.debug_env}"
+    else:
+        profile_line = f"  1) 无可复制 base profile → agent-manager env set {cfg.debug_profile} 仅设置 {cfg.debug_env}（不打印值）"
+    print(profile_line)
+    print(f"  2) 场景 A 连续 {cfg.a_repeat} 次独立会话：footer→任务(working+pending=0)→连发 3 条→即时采样→高频 snapshot+inbox-count→debug 事件→transcript→硬断言")
     print("  3) 场景 B：同流程发 1 条停止控制令，断言中段 receive、提前终止、STOPPED 标记、pending 1→0、无 idle 兜底")
-    print("  4) 场景 C：移除 AM 身份环境变量，fake CLI wrapper，standalone 探针，断言零调用/零报错/无 debug 日志新增/无残留")
+    if adapter.c_mode == "hook-command":
+        print("  4) 场景 C（hook-command）：移除 AM 身份环境变量，fake CLI wrapper，直接以非 AM 输入模拟调用已安装 hook（不启动真实 Codex/agy 会话），断言静默退出/零调用/无报错/无 debug 日志新增/无残留")
+    else:
+        print("  4) 场景 C（opencode-standalone）：移除 AM 身份环境变量，fake CLI wrapper，standalone 探针，断言零调用/零报错/无 debug 日志新增/无残留")
     print("  5) finally 清理：每会话 Archive→回读 archived=true→Kill→回读 running=false；env rm 并 env list 确认；自建 debug 日志删除；临时目录/残留进程清理")
     return 0
 
