@@ -39,7 +39,7 @@ python3 strict_e2e.py --mechanism agy-am-inbox \
   --output-dir /tmp/opencode/agent-message-e2e-agy
 ```
 
-agy 首次在隔离临时 workspace 启动时可能停在 workspace 信任弹窗（`Do you trust the contents of this project?` / `Yes, I trust this folder`）。工具只在启动等待 pane 中检测（大小写/换行健壮），**绝不自动确认、发送按键/Enter 或绕过信任**；识别后立即 fail-fast 中止当前与后续场景，将 `root_cause=agy_workspace_trust_prompt`、pane 片段（另附 `pane_snapshot.txt`）、session_id/name、workspace、选项与检测时间写入场景 `report.json`，随后仍执行完整清理（Archive→回读 `archived=true`→Kill→回读 `running=false`，并清理临时 debug profile、自建日志与临时目录），最终以非零码退出。需由用户手动完成该 workspace 信任后重跑（`--footer` 默认 `Gemini Neon (High)`，模型不同时仍可显式覆盖）。
+agy 机制默认在**本次隔离 `work_root`** 下创建临时可执行 `agy` wrapper，仅通过临时 debug profile 的 `PATH=<wrapper_dir>:<原 PATH>` 生效（opencode/codex 不创建 wrapper、不改 PATH）：启动前用 `shutil.which("agy")` 解析真实 agy 绝对路径（找不到则 setup 失败并在 `summary.json`/`report.json` 留证），wrapper 调用真实 agy 时保留原参数 `"$@"` 并追加 session-only `--settings '{"trustedWorkspaces":["<当前测试会话精确 workspace 路径>"]}'`（JSON 正确转义，当前目录按 `pwd -P`/等价方式解析，A1/A2/A3/B 各自按 cwd 动态取值，不信任父目录或其他目录）。该预信任**不改生产 `~/.gemini/antigravity-cli/settings.json`、不改生产 profile、不模拟按键/Enter/点击，也不绕过其他权限确认**。若预信任未生效而仍出现 workspace 信任弹窗（`Do you trust the contents of this project?` / `Yes, I trust this folder`），工具保留启动 pane 检测（大小写/换行健壮）并立即 fail-fast 中止当前与后续场景，将 `root_cause=agy_workspace_trust_prompt`、pane 片段（另附 `pane_snapshot.txt`）、session_id/name、workspace、选项与检测时间写入场景 `report.json`，随后仍执行完整清理（Archive→回读 `archived=true`→Kill→回读 `running=false`，并清理临时 debug profile、work_root/临时 wrapper、自建日志与临时目录并回读确认），最终以非零码退出，需由用户手动处理信任后重跑（`--footer` 默认 `Gemini Neon (High)`，模型不同时仍可显式覆盖）。
 
 核心验收判据（工具断言、证据与结论均强制写入）：**长轮次 working 期间发送多条消息，必须在当前轮次结束（idle/finished）之前由 agent 主动通过 receive 收取并清空；即使轮次结束后最终收到了消息，只要未在轮次结束前收取，一律判 FAIL，严禁依赖 agent-manager 的轮次后原生投递兜底。**
 
@@ -59,6 +59,7 @@ agy 首次在隔离临时 workspace 启动时可能停在 workspace 信任弹窗
 | `--footer` | `Build · DeepSeek V4.1 Flash 1214 OpenCode Go · max` | `GPT-6-Luna low` | `Gemini Neon (High)` |
 | 场景 C 校验方式 | `opencode run --standalone` 探针 + OpenCode 插件日志 | hook 配置/脚本校验 + 直接非 AM hook 探针（不启动 Codex 会话） | plugin hooks 校验 + 直接非 AM hook 探针（不启动 agy 会话） |
 | transcript 来源 | `opencode session export <agent_session_id>` | `$CODEX_HOME`/`~/.codex` rollout `rollout-*.jsonl`（回退 `thread_history_1.sqlite`） | `~/.gemini/antigravity-cli/brain/<agent_session_id>/.system_generated/logs/transcript_full.jsonl` |
+| 启动信任 | 不适用 | 不适用 | 临时 work_root 下 `agy` PATH wrapper + session-only `--settings` 仅预信任当前测试会话精确 cwd（保留信任弹窗检测 fail-fast；不改生产 settings.json/profile） |
 
 事件表达式规则：逗号分隔项之间为 AND；单项内 `|` 表示任一（例如 Codex 的 `AFTER_REMIND|BEFORE_DEFER` 表示需命中真实注入或 defer 事件之一）；尾部 `*` 为前缀通配（`FAIL_OPEN_*` 覆盖超时/非零退出/非法 JSON 等 fail-open 事件）。不得用不存在的日志或伪造事件替代。
 
@@ -115,7 +116,7 @@ agy 首次在隔离临时 workspace 启动时可能停在 workspace 信任弹窗
 - **场景 B**：同流程发送 1 条停止控制令；硬断言机制日志等效事件、立即采样 `pending=1/working`、中段 receive 收到 `E2E-STOP`、实际步数少于总步数、输出 `STOPPED_BY_DIRECTIVE`、`pending` 1→0、无 idle 兜底、清零后 `EMPTY` 且无重复 receive。
 - **场景 C（OpenCode）**：移除 `AGENT_MANAGER_SESSION_ID`、`AGENT_MANAGER_CLI_CALLER_ID`，复制 base profile 变量到进程环境，设 `OPENCODE_AM_INBOX_CLI` 指向临时 fake CLI wrapper，运行 `opencode run --standalone --format default <最小提示>`；硬断言退出码 0、输出 `C-E2E-OK`、OpenCode 日志出现插件加载行、无插件错误、fake CLI marker 未创建（零 `inbox-count` 调用）、debug 日志无新增、无残留 standalone 进程。
 - **场景 C（Codex/agy，hook-command）**：不启动真实 Codex/agy 会话；移除 `AGENT_MANAGER_SESSION_ID`、`AGENT_MANAGER_CLI_CALLER_ID`、`AM_SESSION_ID`，设对应 fake CLI 环境变量，校验已安装 hooks/plugin 配置与脚本存在，并按机制输入事件（Codex：`PreToolUse`/`PostToolUse`；agy：`PreInvocation`/`PreToolUse`/`Stop`）直接调用 hook 脚本模拟非 AM 调用；硬断言退出码 0、stdout 为空（零注入/零输出）、无错误、fake CLI marker 未创建、debug 日志无新增、无残留进程。
-- **fail-fast 与自动清理**：任一场景 setup 失败、超时、启动阻塞（如 agy 信任弹窗）或任意 FAIL 后立即跳出场景循环，不再 spawn `A2/A3/B/C` 等后续场景；`finally` 仍执行完整清理：每个自建测试会话严格 `archive` → snapshot 回读 `archived=true` → `kill` → snapshot 回读 `running=false`；删除临时 debug profile 并 `env list` 回读确认；仅删除运行前不存在的自建 debug 日志；清理隔离临时目录及归属该目录的残留进程。最终 `cleanup_ok`、结构化失败（如 `root_cause`/`failure`）写入 `report.md` 与 `summary.json`；清理失败如实记录并判 FAIL，非零码退出，逐次结果互不覆盖。
+- **fail-fast 与自动清理**：任一场景 setup 失败（含 agy 找不到真实可执行文件）、超时、启动阻塞（如预信任失效仍出现 agy 信任弹窗）或任意 FAIL 后立即跳出场景循环，不再 spawn `A2/A3/B/C` 等后续场景；`finally` 仍执行完整清理：每个自建测试会话严格 `archive` → snapshot 回读 `archived=true` → `kill` → snapshot 回读 `running=false`；删除临时 debug profile 并 `env list` 回读确认；仅删除运行前不存在的自建 debug 日志；清理隔离临时目录（含 agy 临时 wrapper；`cleanup.agy_wrapper` 记录删除前后回读）及归属该目录的残留进程；临时 wrapper/预信任不改动生产 settings.json/profile。最终 `cleanup_ok`、结构化失败（如 `root_cause`/`failure`）写入 `report.md` 与 `summary.json`；清理失败如实记录并判 FAIL，非零码退出，逐次结果互不覆盖。
 - **证据输出**：`--output-dir` 下生成 `report.md`、`summary.json` 与每个场景目录 `A1/A2/A3/B/C` 的 `report.json`、`debug.log`、`debug_events.json`、`inbox_samples.json`、`transcript_summary.json`（仅保留脱敏后的必要字段，不保存完整原始 transcript；`metadata.transcript_source` 记录来源：`opencode_session_export` / `codex_rollout` / `codex_thread_history` / `agy_transcript_full_jsonl`）；启动阻塞时另附 `pane_snapshot.txt`。
 
 ### 适配其他机制（API）

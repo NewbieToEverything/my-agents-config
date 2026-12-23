@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,6 +18,38 @@ import unittest
 import strict_e2e as e2e
 
 BASE = 1_700_000_000_000
+
+
+@contextlib.contextmanager
+def _fake_agy_path(bin_dir, log_path=None):
+    """Install a fake real `agy` at the front of PATH for tests; restores PATH."""
+    os.makedirs(bin_dir, exist_ok=True)
+    agy = os.path.join(bin_dir, "agy")
+    lines = [
+        f"#!{sys.executable}",
+        "import json",
+        "import os",
+        "import sys",
+    ]
+    if log_path:
+        lines += [
+            f"LOG = {log_path!r}",
+            "with open(LOG, 'a', encoding='utf-8') as fh:",
+            "    fh.write(json.dumps({'argv': sys.argv, 'cwd': os.getcwd()}, ensure_ascii=False) + '\\n')",
+        ]
+    lines.append("sys.exit(0)")
+    with open(agy, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.chmod(agy, 0o755)
+    old_path = os.environ.get("PATH")
+    os.environ["PATH"] = bin_dir + os.pathsep + (old_path or "")
+    try:
+        yield agy
+    finally:
+        if old_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = old_path
 
 
 def _res(argv, rc=0, stdout="", stderr="", timed_out=False, log_argv=None):
@@ -693,11 +726,13 @@ class CliTests(unittest.TestCase):
         self.assertIn("codex-am-inbox", helptext)
         self.assertIn("agy-am-inbox", helptext)
         self.assertIn("idle 后原生投递兜底一律 FAIL", helptext)
+        self.assertIn("trustedWorkspaces", helptext)
+        self.assertIn("不写生产 settings.json", helptext)
 
     def test_dry_run_codex_agy_no_touch(self):
         cases = [
-            ("codex-am-inbox", ["CODEX_AM_INBOX_DEBUG", "codex-am-inbox.log", "AFTER_REMIND|BEFORE_DEFER", "GPT-6-Luna low", "agent_tool=codex"]),
-            ("agy-am-inbox", ["AGY_AM_INBOX_DEBUG", "agy-am-inbox.log", "BEFORE_REMIND|BEFORE_DEFER", "Gemini Neon (High)", "agent_tool=antigravity"]),
+            ("codex-am-inbox", ["CODEX_AM_INBOX_DEBUG", "codex-am-inbox.log", "AFTER_REMIND|BEFORE_DEFER", "GPT-6-Luna low", "agent_tool=codex", "agy_workspace_trust_wrapper=disabled"]),
+            ("agy-am-inbox", ["AGY_AM_INBOX_DEBUG", "agy-am-inbox.log", "BEFORE_REMIND|BEFORE_DEFER", "Gemini Neon (High)", "agent_tool=antigravity", "agy_workspace_trust_wrapper=session-only", "trustedWorkspaces"]),
         ]
         for mechanism, expected in cases:
             with tempfile.TemporaryDirectory(prefix="strict-e2e-dry-mech-") as td:
@@ -1332,6 +1367,228 @@ class FakeAgyStartupRunner(e2e.CommandRunner):
         return _res(argv)
 
 
+class FakeProfileEnvRunner(e2e.CommandRunner):
+    def __init__(self, base_vars=None):
+        self.base_vars = dict(base_vars or {})
+        self.calls = []
+
+    def run(self, argv, *, cwd=None, env=None, timeout=30.0, log_argv=None):
+        argv = [str(a) for a in argv]
+        self.calls.append({"argv": argv, "log_argv": list(log_argv) if log_argv else None, "cwd": cwd, "env": env})
+        if argv[1:3] == ["env", "list"]:
+            return _res(argv, stdout=json.dumps([]))
+        if argv[1:3] == ["env", "show"]:
+            return _res(argv, stdout=json.dumps({"name": "base", "vars": self.base_vars}))
+        if argv[1:3] == ["env", "set"]:
+            return _res(argv)
+        return _res(argv)
+
+
+class AgyTrustWrapperTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="strict-e2e-agy-wrap-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _cfg(self, debug_profile="agy-prof", base_profile="", run_id="wrap1"):
+        return e2e.Config(
+            scenarios=["A"],
+            mechanism="agy-am-inbox",
+            base_profile=base_profile,
+            debug_profile=debug_profile,
+            debug_log=os.path.join(self.tmp, "agy-debug.log"),
+            output_dir=os.path.join(self.tmp, "evidence"),
+            work_root_base=self.tmp,
+            run_id=run_id,
+        ).normalized()
+
+    def test_agy_debug_profile_path_contains_wrapper_and_preserves_original_path(self):
+        with _fake_agy_path(os.path.join(self.tmp, "fake-bin")) as real_agy:
+            cfg = self._cfg()
+            adapter = e2e.AgyAmInboxAdapter(cfg)
+            runner = FakeProfileEnvRunner()
+            e = e2e.E2ERunner(cfg, adapter, runner)
+            e.work_root = os.path.join(self.tmp, "work-a")
+            os.makedirs(e.work_root, exist_ok=True)
+            info = e.prepare_agy_trust_wrapper()
+            self.assertIsNotNone(info)
+            self.assertEqual(info["real_agy"], os.path.abspath(real_agy))
+            self.assertTrue(os.path.isfile(info["wrapper_path"]))
+            self.assertTrue(os.access(info["wrapper_path"], os.X_OK))
+            self.assertTrue(info["wrapper_path"].startswith(e.work_root + os.sep))
+            e.create_debug_profile()
+            env_set = [c["argv"] for c in runner.calls if c["argv"][1:3] == ["env", "set"]]
+            self.assertEqual(len(env_set), 1)
+            args = env_set[0]
+            self.assertIn("AGY_AM_INBOX_DEBUG=1", args)
+            path_args = [a for a in args if a.startswith("PATH=")]
+            self.assertEqual(len(path_args), 1)
+            self.assertEqual(path_args[0], "PATH=" + info["wrapper_dir"] + ":" + os.environ["PATH"])
+
+    def test_agy_profile_preserves_base_profile_path(self):
+        with _fake_agy_path(os.path.join(self.tmp, "fake-bin")):
+            cfg = self._cfg(base_profile="base-prof", debug_profile="agy-prof-base")
+            adapter = e2e.AgyAmInboxAdapter(cfg)
+            runner = FakeProfileEnvRunner(base_vars={"PATH": "/base/original/bin", "KEEP": "x"})
+            e = e2e.E2ERunner(cfg, adapter, runner)
+            e.work_root = os.path.join(self.tmp, "work-base")
+            os.makedirs(e.work_root, exist_ok=True)
+            info = e.prepare_agy_trust_wrapper()
+            e.create_debug_profile()
+            argv = [c["argv"] for c in runner.calls if c["argv"][1:3] == ["env", "set"]][0]
+            self.assertIn("PATH=" + info["wrapper_dir"] + ":/base/original/bin", argv)
+            self.assertIn("KEEP=x", argv)
+
+    def test_agy_wrapper_dynamic_exact_cwd_args_and_json_escaping(self):
+        log_path = os.path.join(self.tmp, "fake-agy.log")
+        with _fake_agy_path(os.path.join(self.tmp, "fake-bin"), log_path) as real_agy:
+            cfg = self._cfg()
+            adapter = e2e.AgyAmInboxAdapter(cfg)
+            runner = FakeProfileEnvRunner()
+            e = e2e.E2ERunner(cfg, adapter, runner)
+            e.work_root = os.path.join(self.tmp, "work-b")
+            os.makedirs(e.work_root, exist_ok=True)
+            info = e.prepare_agy_trust_wrapper()
+            arg_sets = [
+                (os.path.join(self.tmp, "A1", "workspace"), ["--model", "x y", "--flag"]),
+                (os.path.join(self.tmp, "A2", "workspace"), ["--a2"]),
+                (os.path.join(self.tmp, "A3", "workspace"), ["--a3"]),
+                (os.path.join(self.tmp, 'B "quote" workspace'), ["--other"]),
+            ]
+            for ws, _ in arg_sets:
+                os.makedirs(ws, exist_ok=True)
+            fake_home = os.path.join(self.tmp, "fake-home")
+            settings_dir = os.path.join(fake_home, ".gemini", "antigravity-cli")
+            os.makedirs(settings_dir, exist_ok=True)
+            settings_path = os.path.join(settings_dir, "settings.json")
+            prod_before = '{"trustedWorkspaces":["/production/only"]}\n'
+            with open(settings_path, "w", encoding="utf-8") as fh:
+                fh.write(prod_before)
+            env = os.environ.copy()
+            env["HOME"] = fake_home
+            for ws, args in arg_sets:
+                res = subprocess.run(
+                    [info["wrapper_path"], *args],
+                    cwd=ws,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+            with open(settings_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), prod_before)
+            with open(log_path, "r", encoding="utf-8") as fh:
+                records = [json.loads(line) for line in fh.read().splitlines() if line.strip()]
+            self.assertEqual(len(records), len(arg_sets))
+            seen_workspaces = []
+            for rec, (ws, orig_args) in zip(records, arg_sets):
+                argv = rec["argv"]
+                self.assertEqual(argv[0], os.path.abspath(real_agy))
+                self.assertEqual(argv[1 : 1 + len(orig_args)], orig_args)
+                rest = argv[1 + len(orig_args) :]
+                self.assertEqual(len(rest), 2)
+                self.assertEqual(rest[0], "--settings")
+                payload = json.loads(rest[1])
+                expected = os.path.realpath(ws)
+                self.assertEqual(payload, {"trustedWorkspaces": [expected]})
+                self.assertEqual(len(payload["trustedWorkspaces"]), 1)
+                seen_workspaces.append(payload["trustedWorkspaces"][0])
+            self.assertEqual(seen_workspaces, [os.path.realpath(ws) for ws, _ in arg_sets])
+            self.assertEqual(len(set(seen_workspaces)), len(arg_sets))
+
+    def test_opencode_and_codex_do_not_enable_wrapper_or_modify_path(self):
+        for mechanism, base_profile in (("opencode-am-inbox", "ds-auto-go"), ("codex-am-inbox", "")):
+            sub = os.path.join(self.tmp, mechanism)
+            os.makedirs(sub, exist_ok=True)
+            cfg = e2e.Config(
+                scenarios=["A"],
+                mechanism=mechanism,
+                base_profile=base_profile,
+                debug_profile=f"{mechanism}-prof",
+                debug_log=os.path.join(sub, "debug.log"),
+                output_dir=os.path.join(sub, "evidence"),
+                work_root_base=sub,
+                run_id="no-wrap",
+            ).normalized()
+            adapter = e2e.load_adapter(cfg)
+            base_vars = {"OPENCODE_CONFIG_CONTENT": "dummy"} if base_profile else {}
+            runner = FakeProfileEnvRunner(base_vars)
+            e = e2e.E2ERunner(cfg, adapter, runner)
+            e.work_root = os.path.join(sub, "work")
+            os.makedirs(e.work_root, exist_ok=True)
+            self.assertIsNone(e.prepare_agy_trust_wrapper())
+            self.assertIsNone(e.agy_wrapper_info)
+            e.create_debug_profile()
+            env_set = [c["argv"] for c in runner.calls if c["argv"][1:3] == ["env", "set"]]
+            self.assertEqual(len(env_set), 1)
+            self.assertFalse(any(a.startswith("PATH=") for a in env_set[0]), msg=env_set[0])
+            self.assertFalse(os.path.exists(os.path.join(e.work_root, "agy-wrapper")))
+
+    def test_cleanup_removes_wrapper_profile_work_root_and_readbacks(self):
+        with _fake_agy_path(os.path.join(self.tmp, "fake-bin")):
+            cfg = self._cfg(debug_profile="tmp-agy-prof", run_id="cleanup1")
+            adapter = e2e.AgyAmInboxAdapter(cfg)
+            runner = FakeCleanupRunner({}, {"tmp-agy-prof"})
+            e = e2e.E2ERunner(cfg, adapter, runner)
+            e.work_root = os.path.join(self.tmp, "agent-message-e2e-work-cleanup1")
+            os.makedirs(e.work_root, exist_ok=True)
+            info = e.prepare_agy_trust_wrapper()
+            self.assertTrue(os.path.isfile(info["wrapper_path"]))
+            e.profile_attempted = True
+            cleanup = e.cleanup_all()
+            self.assertTrue(cleanup["ok"], msg=cleanup)
+            self.assertFalse(os.path.exists(info["wrapper_path"]))
+            self.assertFalse(os.path.exists(e.work_root))
+            self.assertTrue(cleanup["agy_wrapper"]["exists_before_cleanup"])
+            self.assertTrue(cleanup["agy_wrapper"]["removed"])
+            self.assertFalse(cleanup["agy_wrapper"]["exists_after"])
+            self.assertTrue(cleanup["work_root"]["removed"])
+            self.assertFalse(cleanup["profile"]["present_after"])
+            self.assertEqual(runner.profile_names, set())
+
+    def test_missing_real_agy_fails_setup_leaves_evidence_and_cleans_up(self):
+        empty_bin = os.path.join(self.tmp, "empty-bin")
+        os.makedirs(empty_bin, exist_ok=True)
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = empty_bin
+        try:
+            cfg = e2e.Config(
+                scenarios=["A", "B", "C"],
+                mechanism="agy-am-inbox",
+                base_profile="",
+                debug_profile="missing-agy-prof",
+                debug_log=os.path.join(self.tmp, "agy-debug.log"),
+                output_dir=os.path.join(self.tmp, "evidence"),
+                work_root_base=self.tmp,
+                run_id="noagy",
+                footer_timeout=5.0,
+                a_repeat=3,
+            ).normalized()
+            adapter = e2e.AgyAmInboxAdapter(cfg)
+            runner = FakeAgyStartupRunner("unused", sid="noagy0001")
+            e = e2e.E2ERunner(cfg, adapter, runner)
+            rc = e.run()
+            self.assertEqual(rc, 1)
+            self.assertFalse(any(c["argv"][1:2] == ["spawn"] for c in runner.calls))
+            with open(os.path.join(self.tmp, "evidence", "summary.json"), encoding="utf-8") as fh:
+                summary = json.load(fh)
+            self.assertEqual(summary["verdict"], "FAIL")
+            self.assertTrue(summary["aborted"])
+            self.assertEqual(summary["abort"]["after"], "SETUP")
+            self.assertEqual(summary["abort"]["reason"], "setup_failed")
+            self.assertEqual(summary["abort"]["skipped_scenarios"], ["A1", "A2", "A3", "B", "C"])
+            self.assertIn("agy", summary["abort"]["message"])
+            self.assertTrue(summary["cleanup_ok"])
+            self.assertEqual(runner.profile_names, set())
+            self.assertFalse(os.path.exists(e.work_root))
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+
+
 class TrustPromptDetectionTests(unittest.TestCase):
     def setUp(self):
         self.cfg = _parse_cfg([
@@ -1411,7 +1668,8 @@ class TrustPromptDetectionTests(unittest.TestCase):
             adapter = e2e.AgyAmInboxAdapter(cfg)
             runner = FakeAgyStartupRunner(TRUST_PANE, sid="deadbeef")
             e = e2e.E2ERunner(cfg, adapter, runner)
-            rc = e.run()
+            with _fake_agy_path(os.path.join(tmp, "fake-bin")):
+                rc = e.run()
             self.assertEqual(rc, 1)
 
             spawn_calls = [c for c in runner.calls if c["argv"][1:2] == ["spawn"]]
@@ -1456,6 +1714,16 @@ class TrustPromptDetectionTests(unittest.TestCase):
             self.assertTrue(summary["cleanup"]["sessions"][0]["running_false_confirmed"])
             self.assertFalse(summary["cleanup"]["profile"]["present_after"])
             self.assertTrue(summary["cleanup"]["work_root"]["removed"])
+            self.assertTrue(summary["cleanup"]["agy_wrapper"]["removed"])
+            self.assertFalse(summary["cleanup"]["agy_wrapper"]["exists_after"])
+            env_set_calls = [c["argv"] for c in runner.calls if c["argv"][1:3] == ["env", "set"]]
+            self.assertEqual(len(env_set_calls), 1)
+            wrapper_dir = os.path.join(e.work_root, "agy-wrapper")
+            path_args = [a for a in env_set_calls[0] if a.startswith("PATH=")]
+            self.assertEqual(len(path_args), 1)
+            self.assertTrue(path_args[0].startswith("PATH=" + wrapper_dir + ":"))
+            self.assertIn(os.path.join(tmp, "fake-bin"), path_args[0])
+            self.assertFalse(os.path.exists(os.path.join(wrapper_dir, "agy")))
 
             with open(os.path.join(tmp, "evidence", "report.md"), encoding="utf-8") as fh:
                 md = fh.read()
@@ -1496,7 +1764,8 @@ class FailFastTests(unittest.TestCase):
             adapter = e2e.AgyAmInboxAdapter(cfg)
             runner = FakeAgyStartupRunner("booting...\n", sid="beef0001")
             e = e2e.E2ERunner(cfg, adapter, runner)
-            rc = e.run()
+            with _fake_agy_path(os.path.join(tmp, "fake-bin")):
+                rc = e.run()
             self.assertEqual(rc, 1)
             spawn_calls = [c for c in runner.calls if c["argv"][1:2] == ["spawn"]]
             self.assertEqual(len(spawn_calls), 1)
@@ -1542,7 +1811,8 @@ class FailFastTests(unittest.TestCase):
                 return e2e._finalize_verdict(report)
 
             e.run_busy_scenario = fake_busy
-            e.run()
+            with _fake_agy_path(os.path.join(tmp, "fake-bin")):
+                e.run()
             self.assertEqual(called, ["A1", "A2", "A3"])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -1570,7 +1840,8 @@ class FailFastTests(unittest.TestCase):
                 return e2e._finalize_verdict(report)
 
             e.run_busy_scenario = fake_busy
-            rc = e.run()
+            with _fake_agy_path(os.path.join(tmp, "fake-bin")):
+                rc = e.run()
             self.assertEqual(rc, 1)
             self.assertEqual(called, ["A1"])
             with open(os.path.join(tmp, "evidence", "summary.json"), encoding="utf-8") as fh:

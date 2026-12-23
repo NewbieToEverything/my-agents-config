@@ -41,13 +41,14 @@
 - 无 `AGENT_MANAGER_SESSION_ID` 或非法值立即 no-op，零子进程零副作用；非 AM 零侵入。
 - 绝对 Fail-Open：探针/API 超时、异常、抛错、熔断上限一律放行，不拖垮任务。
 - 禁止读取/打印/写入凭据、`opencode.json`、`auth.json`、`.env` 等隐藏配置值。
-- agy 等交互式 workspace 信任弹窗只检测不代点：严禁自动确认、发送按键/Enter 或绕过信任；识别后立即 fail-fast 中止当前与后续场景，保存 pane/session 结构化证据并执行完整清理，交用户手动处理信任后重跑。
+- agy 等交互式 workspace 信任弹窗只检测不代点：严禁自动确认、发送按键/Enter/点击或绕过信任（含其他权限确认）；识别后立即 fail-fast 中止当前与后续场景，保存 pane/session 结构化证据并执行完整清理，交用户手动处理信任后重跑。
+- 自动化预信任仅限 strict_e2e 自建的隔离临时 workspace：通过临时 work_root 下 PATH wrapper 调用真实 agy 并追加 session-only `--settings`（仅含当前测试会话精确 cwd 的 `trustedWorkspaces`，按各场景 cwd 动态取值）；不得修改生产 `settings.json`/profile，不得信任父目录或无关目录；保留上述弹窗检测 fail-fast 兜底。
 
 ## 清理规范
 
 - 本轮会话逐个：Archive → 回读 `archived=true` → Kill → 回读 `running=false`；只清理自建产物，不触碰无关会话/计划。
 - 任一场景 setup 失败、超时或任意 FAIL 后立即中止后续场景，finally 仍须完成上述完整清理与回读确认；清理失败须如实记录并判 FAIL。
-- 删除临时 debug profile、自建 debug 日志、临时目录与探针；回读确认 profile 消失、无残留进程。
+- 删除临时 debug profile、自建 debug 日志、临时目录（含 agy 临时 wrapper）与探针；回读确认 profile 消失、wrapper/work_root 删除、无残留进程且未改动生产配置。
 
 ## 复用工具与适配
 

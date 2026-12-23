@@ -567,6 +567,7 @@ class Adapter:
     shell_tool_names = {"shell", "bash"}
     terminal_statuses = ("finished", "dead")
     c_mode = "opencode-standalone"
+    agy_workspace_trust_wrapper = False
 
     def __init__(self, config: Optional[Any] = None):
         self.config = None
@@ -1708,6 +1709,7 @@ class AgyAmInboxAdapter(Adapter):
     shell_tool_names = {"run_command", "shell", "bash", "shell_command", "exec_command", "unified_exec", "command"}
     terminal_statuses = ("finished", "dead", "idle")
     c_mode = "hook-command"
+    agy_workspace_trust_wrapper = True
     trust_prompt_markers = (
         "do you trust the contents of this project?",
         "yes, i trust this folder",
@@ -2545,6 +2547,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "发送的消息必须在轮次结束前 receive 排空，idle 后原生投递兜底一律 FAIL。"
         ),
         formatter_class=_HelpFormatter,
+        epilog=(
+            "agy-am-inbox 默认在隔离 work_root 创建临时 PATH wrapper，调用真实 agy 时追加 session-only "
+            "--settings '{\"trustedWorkspaces\":[\"<当前测试会话精确 cwd>\"]}'，仅预信任本次测试 workspace "
+            "精确路径（不写生产 settings.json/profile，不信任父目录或其他目录，保留 workspace 信任弹窗"
+            "检测与 fail-fast）；opencode/codex 不启用 wrapper、不改 PATH。"
+        ),
     )
     p.add_argument("--scenario", action="append", choices=["A", "B", "C"], dest="scenarios",
                    help="选择场景，可重复；缺省执行 A,B,C")
@@ -2787,6 +2795,7 @@ class E2ERunner:
         self.created_sessions: List[dict] = []
         self.profile_attempted = False
         self.work_root: Optional[str] = None
+        self.agy_wrapper_info: Optional[Dict[str, Any]] = None
         self.debug_log_existed_before = os.path.exists(cfg.debug_log)
         self.debug_log_size_before = file_size(cfg.debug_log)
         self.report_dir = cfg.output_dir
@@ -2847,6 +2856,53 @@ class E2ERunner:
                     names.append(item["name"])
         return names
 
+    def prepare_agy_trust_wrapper(self) -> Optional[dict]:
+        """Create a session-only PATH wrapper for agy (agy mechanism only).
+
+        The wrapper resolves the current workspace at invocation time and
+        appends ``--settings '{"trustedWorkspaces":["<exact cwd>"]}'`` to the
+        real agy invocation. It never writes production settings/profile and
+        never trusts parent/unrelated directories.
+        """
+        if not getattr(self.adapter, "agy_workspace_trust_wrapper", False):
+            return None
+        if not self.work_root:
+            raise RuntimeError("work_root 尚未初始化，无法创建 agy 临时信任 wrapper")
+        real_agy = shutil.which("agy")
+        if not real_agy:
+            raise RuntimeError("PATH 中未找到真实 agy 可执行文件（shutil.which('agy') 为空），无法创建 session-only 信任 wrapper")
+        real_agy = os.path.abspath(real_agy)
+        wrapper_dir = os.path.join(self.work_root, "agy-wrapper")
+        wrapper_path = os.path.join(wrapper_dir, "agy")
+        os.makedirs(wrapper_dir, exist_ok=True)
+        python = sys.executable
+        script = (
+            f"#!{python}\n"
+            "import json\n"
+            "import os\n"
+            "import sys\n"
+            f"REAL_AGY = {real_agy!r}\n"
+            "workspace = os.path.realpath(os.getcwd())\n"
+            "settings = json.dumps(\n"
+            "    {'trustedWorkspaces': [workspace]},\n"
+            "    ensure_ascii=False,\n"
+            "    separators=(',', ':'),\n"
+            ")\n"
+            "os.execv(REAL_AGY, [REAL_AGY] + sys.argv[1:] + ['--settings', settings])\n"
+        )
+        with open(wrapper_path, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        os.chmod(wrapper_path, 0o755)
+        self.agy_wrapper_info = {
+            "enabled": True,
+            "created": True,
+            "wrapper_dir": wrapper_dir,
+            "wrapper_path": wrapper_path,
+            "real_agy": real_agy,
+        }
+        self.log("agy: 已创建临时 session-only workspace 信任 wrapper（精确当前目录，不改生产配置，保留弹窗检测）")
+        return dict(self.agy_wrapper_info)
+
     def create_debug_profile(self) -> None:
         existing = self.env_profile_names()
         if self.cfg.debug_profile in existing:
@@ -2854,6 +2910,12 @@ class E2ERunner:
         base_vars = self.read_profile_vars(self.cfg.base_profile) if self.cfg.base_profile else {}
         new_vars = dict(base_vars)
         new_vars[self.cfg.debug_env] = self.cfg.debug_env_value
+        if self.agy_wrapper_info and self.agy_wrapper_info.get("wrapper_dir"):
+            original_path = new_vars.get("PATH")
+            if original_path is None:
+                original_path = os.environ.get("PATH", "")
+            wrapper_dir = self.agy_wrapper_info["wrapper_dir"]
+            new_vars["PATH"] = f"{wrapper_dir}:{original_path}" if original_path else wrapper_dir
         argv = [self.cfg.agent_manager_bin, "env", "set", self.cfg.debug_profile] + [
             f"{k}={v}" for k, v in sorted(new_vars.items())
         ]
@@ -3579,8 +3641,12 @@ class E2ERunner:
             "profile": {},
             "debug_log": {},
             "work_root": {},
+            "agy_wrapper": {},
             "ok": True,
         }
+        wrapper_info = dict(self.agy_wrapper_info) if self.agy_wrapper_info else {}
+        if wrapper_info:
+            wrapper_info["exists_before_cleanup"] = os.path.exists(wrapper_info.get("wrapper_path", ""))
         # 1) Sessions: Archive -> readback archived=true -> Kill -> readback running=false
         for rec in list(self.created_sessions):
             sid = rec.get("sid")
@@ -3734,6 +3800,18 @@ class E2ERunner:
         else:
             wr_info["skipped"] = True
         cleanup["work_root"] = wr_info
+        if wrapper_info:
+            wrapper_path = wrapper_info.get("wrapper_path", "")
+            wrapper_info["exists_after"] = bool(wrapper_path) and os.path.exists(wrapper_path)
+            wrapper_info["removed"] = not wrapper_info["exists_after"]
+            if not wrapper_info["removed"]:
+                cleanup["ok"] = False
+        else:
+            wrapper_info = {
+                "enabled": bool(getattr(self.adapter, "agy_workspace_trust_wrapper", False)),
+                "created": False,
+            }
+        cleanup["agy_wrapper"] = wrapper_info
         return cleanup
 
     # ---- main orchestration -----------------------------------------------
@@ -3772,6 +3850,8 @@ class E2ERunner:
         }
         cleanup_ok = cleanup.get("ok") is True
         overall_pass = bool(reports) and all(r.get("verdict") == "PASS" for r in reports) and cleanup_ok
+        # agy 临时 wrapper 仅清理于隔离 work_root；生产 settings.json/profile 从不写入。
+        # 信任弹窗检测保持在 wait_footer/detect_startup_blocker 中，预信任失效时仍 fail-fast。
         trust_prompt_failures = [
             r for r in reports if r.get("root_cause") == "agy_workspace_trust_prompt"
         ]
@@ -3910,9 +3990,10 @@ class E2ERunner:
         }
         try:
             try:
+                self.prepare_agy_trust_wrapper()
                 self.create_debug_profile()
             except Exception as exc:
-                msg = f"创建临时 debug profile 失败：{type(exc).__name__}: {exc}"
+                msg = f"初始化临时 debug profile/隔离环境失败：{type(exc).__name__}: {exc}"
                 self.log(msg)
                 reports = [self.make_error_report("SETUP", "setup", [msg], now_ms())]
                 statuses = ["SETUP: FAIL"]
@@ -3999,21 +4080,32 @@ def print_dry_run(cfg: Config, adapter: Adapter) -> int:
     print(f"footer={cfg.footer!r}")
     if adapter.c_mode == "hook-command":
         print(f"codex_home={cfg.codex_home} agy_root={cfg.agy_root} hook_script={cfg.hook_script or '<discover>'} hook_config={cfg.hook_config or '<discover>'}")
+    if getattr(adapter, "agy_workspace_trust_wrapper", False):
+        print(
+            "agy_workspace_trust_wrapper=session-only（work_root 下临时 agy PATH wrapper：调用真实 agy 追加 "
+            "--settings '{\"trustedWorkspaces\":[\"<当前测试会话精确 cwd>\"]}'；不改生产 settings.json/profile，"
+            "动态按各场景 cwd 取值；保留信任弹窗检测 fail-fast）"
+        )
+    else:
+        print("agy_workspace_trust_wrapper=disabled（仅 agy-am-inbox 启用，不改 PATH）")
     print(f"output_dir={cfg.output_dir} work_root_base={cfg.work_root_base}")
     print(f"core_criterion={CORE_ACCEPTANCE}")
     print("计划：")
+    profile_suffix = " + 临时 agy wrapper PATH" if getattr(adapter, "agy_workspace_trust_wrapper", False) else ""
     if cfg.base_profile:
-        profile_line = f"  1) agent-manager env show {cfg.base_profile} --json 程序化复制 vars（不打印值）→ env set {cfg.debug_profile} 追加 {cfg.debug_env}"
+        profile_line = f"  1) agent-manager env show {cfg.base_profile} --json 程序化复制 vars（不打印值）→ env set {cfg.debug_profile} 追加 {cfg.debug_env}{profile_suffix}"
     else:
-        profile_line = f"  1) 无可复制 base profile → agent-manager env set {cfg.debug_profile} 仅设置 {cfg.debug_env}（不打印值）"
+        profile_line = f"  1) 无可复制 base profile → agent-manager env set {cfg.debug_profile} 仅设置 {cfg.debug_env}{profile_suffix}（不打印值）"
     print(profile_line)
+    if getattr(adapter, "agy_workspace_trust_wrapper", False):
+        print("  1b) 在隔离 work_root 创建可执行临时 agy wrapper（shutil.which('agy') 解析真实绝对路径；缺失则 setup 失败留证；wrapper 运行时按 pwd -P/等价当前目录生成 --settings JSON 并保留原参数）")
     print(f"  2) 场景 A 连续 {cfg.a_repeat} 次独立会话：启动等待 footer（适配器启动阻塞弹窗只检测不代点，命中即停并留证）→任务(working+pending=0)→连发 3 条→即时采样→高频 snapshot+inbox-count→debug 事件→transcript→硬断言")
     print("  3) 场景 B：同流程发 1 条停止控制令，断言中段 receive、提前终止、STOPPED 标记、pending 1→0、无 idle 兜底")
     if adapter.c_mode == "hook-command":
         print("  4) 场景 C（hook-command）：移除 AM 身份环境变量，fake CLI wrapper，直接以非 AM 输入模拟调用已安装 hook（不启动真实 Codex/agy 会话），断言静默退出/零调用/无报错/无 debug 日志新增/无残留")
     else:
         print("  4) 场景 C（opencode-standalone）：移除 AM 身份环境变量，fake CLI wrapper，standalone 探针，断言零调用/零报错/无 debug 日志新增/无残留")
-    print("  5) 任一场景 setup 失败/超时/FAIL 即 fail-fast 中止后续场景；finally 清理：每会话 Archive→回读 archived=true→Kill→回读 running=false；env rm 并 env list 确认；自建 debug 日志删除；临时目录/残留进程清理")
+    print("  5) 任一场景 setup 失败/超时/FAIL 即 fail-fast 中止后续场景；finally 清理：每会话 Archive→回读 archived=true→Kill→回读 running=false；env rm 并 env list 确认；自建 debug 日志删除；临时目录/残留进程清理（含临时 agy wrapper 与 work_root 回读确认删除）")
     return 0
 
 
