@@ -47,7 +47,7 @@ DEFAULT_RECEIVE_REGEX = r"agent-manager-cli\s+receive\b"
 DEFAULT_CODEX_DEBUG_LOG = "~/.local/state/agent-scheduler/codex-am-inbox.log"
 DEFAULT_AGY_DEBUG_LOG = "~/.local/state/agent-scheduler/agy-am-inbox.log"
 DEFAULT_CODEX_FOOTER = "GPT-6-Luna low"
-DEFAULT_AGY_FOOTER = "Gemini Helium (Low)"
+DEFAULT_AGY_FOOTER = "Gemini Neon (High)"
 
 # Expected event expressions: comma-separated terms are AND requirements; `|`
 # inside a term means any of its alternatives; a trailing `*` matches a prefix.
@@ -538,6 +538,14 @@ class ParsedTranscript:
         }
 
 
+class StartupBlockedError(RuntimeError):
+    """Raised when an interactive startup blocker (e.g. trust prompt) is detected."""
+
+    def __init__(self, blocker: dict):
+        self.blocker = dict(blocker)
+        super().__init__(str(blocker.get("message") or blocker.get("root_cause") or "startup blocked"))
+
+
 class Adapter:
     """Replaceable adapter interface.
 
@@ -583,6 +591,17 @@ class Adapter:
         self.plugin_id = plugin_id
         if hasattr(config, "empty_debug_event") and getattr(config, "empty_debug_event"):
             self.empty_event = config.empty_debug_event
+
+    # ---- startup / prompts -------------------------------------------------
+
+    def detect_startup_blocker(self, pane_text: str) -> Optional[dict]:
+        """Detect interactive startup prompts that block automation.
+
+        Adapters must only *detect* and report such prompts. Never confirm,
+        send keys/Enter, or bypass them; the runner stops fail-fast and leaves
+        resolution to the user. Default: no startup blockers.
+        """
+        return None
 
     # ---- prompts / markers -------------------------------------------------
 
@@ -1689,6 +1708,41 @@ class AgyAmInboxAdapter(Adapter):
     shell_tool_names = {"run_command", "shell", "bash", "shell_command", "exec_command", "unified_exec", "command"}
     terminal_statuses = ("finished", "dead", "idle")
     c_mode = "hook-command"
+    trust_prompt_markers = (
+        "do you trust the contents of this project?",
+        "yes, i trust this folder",
+    )
+
+    def detect_workspace_trust_prompt(self, pane_text: str) -> Optional[dict]:
+        """Detect agy workspace trust dialog; never interact with or bypass it."""
+        if not isinstance(pane_text, str) or not pane_text.strip():
+            return None
+        clean = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", pane_text)
+        normalized = re.sub(r"\s+", " ", clean).strip().lower()
+        matched = [m for m in self.trust_prompt_markers if m in normalized]
+        if not matched:
+            return None
+        options: List[str] = []
+        if re.search(r"yes,\s*i\s+trust\s+this\s+folder", clean, re.I):
+            options.append("Yes, I trust this folder")
+        if re.search(r"no,\s*exit", clean, re.I):
+            options.append("No, exit")
+        safe_pane = sanitize_text(clean)
+        return {
+            "root_cause": "agy_workspace_trust_prompt",
+            "type": "agy_workspace_trust_prompt",
+            "message": (
+                "检测到 agy workspace 信任弹窗；工具不会自动确认、发送按键/Enter 或绕过信任，"
+                "已 fail-fast 中止后续场景，须由用户手动处理 workspace 信任后重跑"
+            ),
+            "markers": matched,
+            "options": options,
+            "pane": safe_pane,
+            "pane_excerpt": sanitize_text(clean, 1500),
+        }
+
+    def detect_startup_blocker(self, pane_text: str) -> Optional[dict]:
+        return self.detect_workspace_trust_prompt(pane_text)
 
     @staticmethod
     def extract_command(args: Any) -> str:
@@ -2010,6 +2064,16 @@ def _finalize_verdict(report: dict) -> dict:
     report["failures"] = failed + ([f"errors:{len(errors)}"] if errors else [])
     report["verdict"] = "PASS" if (not failed and not errors) else "FAIL"
     return report
+
+
+def _pre_cleanup_failure_summary(report: dict) -> Tuple[bool, List[str]]:
+    """Evaluate a scenario before global cleanup sets the cleanup_ok check."""
+    checks = report.get("checks") or {}
+    failed = [k for k, v in checks.items() if k != "cleanup_ok" and v is not True]
+    errors = report.get("errors") or []
+    if errors:
+        failed.append(f"errors:{len(errors)}")
+    return (bool(checks) and not failed), failed
 
 
 def evaluate_busy_run(data: BusyRunData, adapter: Adapter) -> dict:
@@ -2853,6 +2917,10 @@ class E2ERunner:
             "--name", name,
             "--json",
         ]
+        # Track the self-created session before spawning so interruption or a
+        # failed/timeout spawn still gets resolved and cleaned up by name.
+        record: Dict[str, Any] = {"sid": None, "name": name, "tag": tag}
+        self.created_sessions.append(record)
         res = self.runner.run(argv, timeout=self.cfg.probe_timeout)
         if not res.ok:
             raise RuntimeError(f"agent-manager spawn 失败 rc={res.rc} timed_out={res.timed_out}")
@@ -2861,10 +2929,10 @@ class E2ERunner:
             sid = self.find_session_by_name(name)
         if not sid:
             raise RuntimeError("无法从 spawn 输出或快照解析 session id")
-        self.created_sessions.append({"sid": sid, "name": name, "tag": tag})
+        record["sid"] = sid
         return sid
 
-    def wait_footer(self, sid: str) -> Tuple[bool, str]:
+    def wait_footer(self, sid: str) -> Tuple[bool, str, Optional[dict]]:
         deadline = time.monotonic() + self.cfg.footer_timeout
         last_screen = ""
         while time.monotonic() < deadline:
@@ -2874,10 +2942,21 @@ class E2ERunner:
             )
             if res.ok:
                 last_screen = res.stdout
+                # Detect blocking startup prompts before the footer check: a
+                # trust dialog may already render the footer status line.
+                blocker = self.adapter.detect_startup_blocker(last_screen)
+                if blocker:
+                    detected_ms = now_ms()
+                    blocker = dict(blocker)
+                    blocker.setdefault("detected_ms", detected_ms)
+                    blocker.setdefault("detected_at", ms_to_iso(blocker["detected_ms"]))
+                    blocker["during"] = "wait_footer"
+                    err = f"{blocker.get('root_cause')}: {blocker.get('message')}"
+                    return False, err, blocker
                 if self.cfg.footer in last_screen:
-                    return True, ""
+                    return True, "", None
             time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
-        return False, f"footer 未在 {self.cfg.footer_timeout}s 内出现: {sanitize_text(last_screen[-500:], 500)}"
+        return False, f"footer 未在 {self.cfg.footer_timeout}s 内出现: {sanitize_text(last_screen[-500:], 500)}", None
 
     def send_message(self, sid: str, text: str) -> CommandResult:
         argv = [self.cfg.agent_manager_bin, "send", sid, text, "--json"]
@@ -2938,6 +3017,7 @@ class E2ERunner:
         debug_raw: Optional[str] = None,
         samples: Optional[List[InboxSample]] = None,
         transcript: Optional[ParsedTranscript] = None,
+        pane_snapshot: Optional[str] = None,
     ) -> None:
         d = self.run_dir(tag)
         os.makedirs(d, exist_ok=True)
@@ -2951,6 +3031,9 @@ class E2ERunner:
             self.write_json(os.path.join(d, "inbox_samples.json"), [s.to_dict() for s in samples])
         if transcript is not None:
             self.write_json(os.path.join(d, "transcript_summary.json"), transcript.to_summary())
+        if pane_snapshot is not None:
+            with open(os.path.join(d, "pane_snapshot.txt"), "w", encoding="utf-8") as f:
+                f.write(sanitize_text(pane_snapshot))
 
     # ---- transcript export ------------------------------------------------
 
@@ -3001,6 +3084,8 @@ class E2ERunner:
         send_errors: List[str] = []
         timed_out = False
         finished_ms: Optional[int] = None
+        pane_snapshot: Optional[str] = None
+        structured_failure: Optional[dict] = None
 
         def add_sample(s: InboxSample) -> None:
             with samples_lock:
@@ -3009,8 +3094,23 @@ class E2ERunner:
         try:
             self.log(f"{tag}: spawn 隔离会话 {sess_name} (profile={self.cfg.debug_profile})")
             sid = self.spawn_session(tag, sess_name, workspace)
-            ok_footer, footer_err = self.wait_footer(sid)
+            ok_footer, footer_err, blocker = self.wait_footer(sid)
             if not ok_footer:
+                if blocker:
+                    structured_failure = dict(blocker)
+                    structured_failure.update({
+                        "session_id": sid,
+                        "session_name": sess_name,
+                        "workspace": workspace,
+                    })
+                    structured_failure.setdefault("detected_ms", now_ms())
+                    structured_failure.setdefault("detected_at", ms_to_iso(structured_failure["detected_ms"]))
+                    structured_failure.setdefault("pane_excerpt", sanitize_text(structured_failure.get("pane", ""), 1500))
+                    pane_snapshot = structured_failure.get("pane") or ""
+                    setup_errors.append(
+                        f"root_cause={structured_failure.get('root_cause')}: {structured_failure.get('message')}"
+                    )
+                    raise StartupBlockedError(structured_failure)
                 setup_errors.append(footer_err)
                 raise RuntimeError("footer 等待失败")
             steps = self.cfg.task_steps
@@ -3131,6 +3231,29 @@ class E2ERunner:
                 "burst_send_count": len(burst_msgs),
             }
             report = _finalize_verdict(report)
+        except StartupBlockedError as exc:
+            failure = dict(exc.blocker)
+            failure.setdefault("session_id", sid)
+            failure.setdefault("session_name", sess_name)
+            failure.setdefault("workspace", workspace)
+            failure.setdefault("detected_ms", now_ms())
+            failure.setdefault("detected_at", ms_to_iso(failure["detected_ms"]))
+            failure.setdefault("pane_excerpt", sanitize_text(failure.get("pane", ""), 1500))
+            structured_failure = failure
+            pane_snapshot = failure.get("pane") or pane_snapshot
+            errors.append(f"{failure.get('root_cause')}: {exc}")
+            if report is None:
+                report = self.make_error_report(tag, kind, setup_errors + send_errors + errors, started_ms)
+            else:
+                report.setdefault("errors", []).extend(errors)
+                report = _finalize_verdict(report)
+            report.setdefault("metadata", {}).update({
+                "mechanism": self.adapter.mechanism_name,
+                "profile": self.cfg.debug_profile,
+                "workspace": workspace,
+                "session_id": sid,
+                "session_name": sess_name,
+            })
         except Exception as exc:
             errors.append(f"{type(exc).__name__}: {exc}")
             if report is None:
@@ -3138,15 +3261,26 @@ class E2ERunner:
             else:
                 report.setdefault("errors", []).extend(errors)
                 report = _finalize_verdict(report)
-            if sid:
-                report.setdefault("metadata", {}).update({
-                    "mechanism": self.adapter.mechanism_name,
-                    "profile": self.cfg.debug_profile,
-                    "workspace": workspace,
-                    "session_id": sid,
-                    "session_name": sess_name,
-                })
+            report.setdefault("metadata", {}).update({
+                "mechanism": self.adapter.mechanism_name,
+                "profile": self.cfg.debug_profile,
+                "workspace": workspace,
+                "session_id": sid,
+                "session_name": sess_name,
+            })
         finally:
+            if structured_failure is not None and report is not None:
+                report["root_cause"] = structured_failure.get("root_cause")
+                report["failure_type"] = structured_failure.get("type") or structured_failure.get("root_cause")
+                report["failure"] = structured_failure
+                for key in ("session_id", "session_name", "workspace", "profile", "mechanism"):
+                    if key == "profile":
+                        report.setdefault("metadata", {}).setdefault("profile", self.cfg.debug_profile)
+                    elif key == "mechanism":
+                        report.setdefault("metadata", {}).setdefault("mechanism", self.adapter.mechanism_name)
+                    elif structured_failure.get(key) is not None:
+                        report.setdefault("metadata", {}).setdefault(key, structured_failure.get(key))
+                report = _finalize_verdict(report)
             stop_event.set()
             if sampler and sampler.is_alive():
                 sampler.join(timeout=1.0)
@@ -3159,9 +3293,9 @@ class E2ERunner:
                             debug_events.append(ev)
                 report = report or self.make_error_report(tag, kind, setup_errors + send_errors + errors, started_ms)
                 if parsed_tx is not None:
-                    self.write_scenario_evidence(tag, report, debug_events, debug_raw, sorted(samples, key=lambda x: x.t_ms), parsed_tx)
+                    self.write_scenario_evidence(tag, report, debug_events, debug_raw, sorted(samples, key=lambda x: x.t_ms), parsed_tx, pane_snapshot)
                 else:
-                    self.write_scenario_evidence(tag, report, debug_events, debug_raw, sorted(samples, key=lambda x: x.t_ms), None)
+                    self.write_scenario_evidence(tag, report, debug_events, debug_raw, sorted(samples, key=lambda x: x.t_ms), None, pane_snapshot)
             except Exception:
                 traceback.print_exc()
         return report
@@ -3449,64 +3583,113 @@ class E2ERunner:
         }
         # 1) Sessions: Archive -> readback archived=true -> Kill -> readback running=false
         for rec in list(self.created_sessions):
-            sid = rec["sid"]
-            entry: Dict[str, Any] = {"sid": sid, "name": rec["name"], "tag": rec["tag"]}
-            arc = self.runner.run(
-                [self.cfg.agent_manager_bin, "archive", sid, "--json"],
-                timeout=self.cfg.cleanup_timeout,
-            )
-            entry["archive_rc"] = arc.rc
-            entry["archive_timed_out"] = arc.timed_out
-            sess1, err1 = self.snapshot_session(sid)
-            archived_confirmed = bool(sess1 and sess1.get("archived") is True)
-            entry["archive_readback"] = {
-                "status": (sess1 or {}).get("status") if sess1 else None,
-                "running": (sess1 or {}).get("running") if sess1 else None,
-                "archived": (sess1 or {}).get("archived") if sess1 else None,
-                "error": err1,
-            }
-            entry["archived_confirmed"] = archived_confirmed
-            entry["kill_rc"] = None
-            entry["kill_timed_out"] = False
-            entry["kill_readback"] = None
-            running_false_confirmed = False
-            if archived_confirmed:
-                kill = self.runner.run(
-                    [self.cfg.agent_manager_bin, "kill", sid, "--json"],
+            sid = rec.get("sid")
+            entry: Dict[str, Any] = {"sid": sid, "name": rec.get("name"), "tag": rec.get("tag")}
+            try:
+                if not sid:
+                    # Spawn may have succeeded without a parsed sid; resolve the
+                    # self-created session by its unique name so it is cleaned.
+                    try:
+                        snap = self.snapshot_raw()
+                    except Exception as exc:
+                        entry["resolve_error"] = f"{type(exc).__name__}: {exc}"
+                        snap = None
+                    if snap is None:
+                        entry["ok"] = False
+                        entry["error"] = "snapshot_failed_for_cleanup_resolution"
+                        cleanup["sessions"].append(entry)
+                        cleanup["ok"] = False
+                        continue
+                    sessions = snap.get("sessions")
+                    if isinstance(sessions, dict):
+                        sessions = list(sessions.values())
+                    if isinstance(sessions, list):
+                        for s in sessions:
+                            if isinstance(s, dict) and s.get("name") == rec.get("name"):
+                                cand = s.get("id")
+                                if isinstance(cand, str) and cand:
+                                    sid = cand
+                                    break
+                    if sid:
+                        rec["sid"] = sid
+                        entry["sid"] = sid
+                        entry["sid_resolved_from_snapshot"] = True
+                    else:
+                        entry["ok"] = True
+                        entry["note"] = "self_created_session_not_present_in_snapshot"
+                        cleanup["sessions"].append(entry)
+                        continue
+                if not sid:
+                    entry["ok"] = False
+                    entry["error"] = "session_not_found_for_cleanup"
+                    cleanup["sessions"].append(entry)
+                    cleanup["ok"] = False
+                    continue
+                arc = self.runner.run(
+                    [self.cfg.agent_manager_bin, "archive", sid, "--json"],
                     timeout=self.cfg.cleanup_timeout,
                 )
-                entry["kill_rc"] = kill.rc
-                entry["kill_timed_out"] = kill.timed_out
-                sess2, err2 = self.snapshot_session(sid)
-                running_false_confirmed = bool(sess2 and sess2.get("running") is False)
-                entry["kill_readback"] = {
-                    "status": (sess2 or {}).get("status") if sess2 else None,
-                    "running": (sess2 or {}).get("running") if sess2 else None,
-                    "archived": (sess2 or {}).get("archived") if sess2 else None,
-                    "error": err2,
+                entry["archive_rc"] = arc.rc
+                entry["archive_timed_out"] = arc.timed_out
+                sess1, err1 = self.snapshot_session(sid)
+                archived_confirmed = bool(sess1 and sess1.get("archived") is True)
+                entry["archive_readback"] = {
+                    "status": (sess1 or {}).get("status") if sess1 else None,
+                    "running": (sess1 or {}).get("running") if sess1 else None,
+                    "archived": (sess1 or {}).get("archived") if sess1 else None,
+                    "error": err1,
                 }
-            entry["running_false_confirmed"] = running_false_confirmed
-            entry["ok"] = bool(archived_confirmed and entry["kill_rc"] == 0 and running_false_confirmed)
-            cleanup["sessions"].append(entry)
-            if not entry["ok"]:
+                entry["archived_confirmed"] = archived_confirmed
+                entry["kill_rc"] = None
+                entry["kill_timed_out"] = False
+                entry["kill_readback"] = None
+                running_false_confirmed = False
+                if archived_confirmed:
+                    kill = self.runner.run(
+                        [self.cfg.agent_manager_bin, "kill", sid, "--json"],
+                        timeout=self.cfg.cleanup_timeout,
+                    )
+                    entry["kill_rc"] = kill.rc
+                    entry["kill_timed_out"] = kill.timed_out
+                    sess2, err2 = self.snapshot_session(sid)
+                    running_false_confirmed = bool(sess2 and sess2.get("running") is False)
+                    entry["kill_readback"] = {
+                        "status": (sess2 or {}).get("status") if sess2 else None,
+                        "running": (sess2 or {}).get("running") if sess2 else None,
+                        "archived": (sess2 or {}).get("archived") if sess2 else None,
+                        "error": err2,
+                    }
+                entry["running_false_confirmed"] = running_false_confirmed
+                entry["ok"] = bool(archived_confirmed and entry["kill_rc"] == 0 and running_false_confirmed)
+                cleanup["sessions"].append(entry)
+                if not entry["ok"]:
+                    cleanup["ok"] = False
+            except Exception as exc:
+                entry["ok"] = False
+                entry["error"] = f"cleanup_exception: {type(exc).__name__}: {exc}"
+                cleanup["sessions"].append(entry)
                 cleanup["ok"] = False
 
         # 2) Temporary debug profile removal + readback.
         profile_info: Dict[str, Any] = {"name": self.cfg.debug_profile, "attempted": self.profile_attempted}
         if self.profile_attempted:
-            rm = self.runner.run(
-                [self.cfg.agent_manager_bin, "env", "rm", self.cfg.debug_profile, "--json"],
-                timeout=self.cfg.cleanup_timeout,
-            )
-            profile_info["rm_rc"] = rm.rc
-            profile_info["rm_timed_out"] = rm.timed_out
             try:
-                names = self.env_profile_names()
-                profile_info["present_after"] = self.cfg.debug_profile in names
+                rm = self.runner.run(
+                    [self.cfg.agent_manager_bin, "env", "rm", self.cfg.debug_profile, "--json"],
+                    timeout=self.cfg.cleanup_timeout,
+                )
+                profile_info["rm_rc"] = rm.rc
+                profile_info["rm_timed_out"] = rm.timed_out
+                try:
+                    names = self.env_profile_names()
+                    profile_info["present_after"] = self.cfg.debug_profile in names
+                except Exception as exc:
+                    profile_info["present_after"] = None
+                    profile_info["readback_error"] = f"{type(exc).__name__}: {exc}"
+                if rm.rc != 0 or profile_info.get("present_after") is not False:
+                    cleanup["ok"] = False
             except Exception as exc:
-                profile_info["present_after"] = None
-                profile_info["readback_error"] = f"{type(exc).__name__}: {exc}"
-            if rm.rc != 0 or profile_info.get("present_after") is not False:
+                profile_info["error"] = f"cleanup_exception: {type(exc).__name__}: {exc}"
                 cleanup["ok"] = False
         else:
             profile_info["skipped"] = True
@@ -3573,8 +3756,35 @@ class E2ERunner:
             _finalize_verdict(report)
             self.write_json(os.path.join(self.run_dir(tag), "report.json"), report)
 
-    def write_summary(self, reports: List[dict], cleanup: dict, statuses: List[str]) -> str:
-        overall_pass = bool(reports) and all(r.get("verdict") == "PASS" for r in reports) and cleanup.get("ok") is True
+    def write_summary(
+        self,
+        reports: List[dict],
+        cleanup: dict,
+        statuses: List[str],
+        abort_info: Optional[dict] = None,
+    ) -> str:
+        abort_info = abort_info or {
+            "aborted": False,
+            "after": None,
+            "reason": None,
+            "message": "",
+            "skipped_scenarios": [],
+        }
+        cleanup_ok = cleanup.get("ok") is True
+        overall_pass = bool(reports) and all(r.get("verdict") == "PASS" for r in reports) and cleanup_ok
+        trust_prompt_failures = [
+            r for r in reports if r.get("root_cause") == "agy_workspace_trust_prompt"
+        ]
+        manual_action = None
+        if trust_prompt_failures:
+            manual_action = (
+                "检测到 agy workspace 信任弹窗：工具未自动确认、未发送按键/Enter、未绕过信任；"
+                "请用户手动处理 workspace 信任后重跑 strict_e2e（工具已自动执行本次自建会话、"
+                "临时 debug profile、自建日志与临时目录清理；若清理失败见 cleanup 字段）。"
+            )
+        root_causes = sorted({
+            str(r.get("root_cause")) for r in reports if r.get("root_cause")
+        })
         summary = {
             "core_criterion": CORE_ACCEPTANCE,
             "verdict": "PASS" if overall_pass else "FAIL",
@@ -3584,11 +3794,19 @@ class E2ERunner:
             "task_steps": self.cfg.task_steps,
             "a_repeat": self.cfg.a_repeat,
             "scenarios": statuses,
+            "cleanup_ok": cleanup_ok,
+            "aborted": bool(abort_info.get("aborted")),
+            "abort": abort_info,
+            "root_causes": root_causes,
+            "manual_action_required": manual_action,
             "reports": [
                 {
                     "tag": r.get("tag"),
                     "kind": r.get("kind"),
                     "verdict": r.get("verdict"),
+                    "root_cause": r.get("root_cause"),
+                    "failure_type": r.get("failure_type"),
+                    "failure": r.get("failure"),
                     "failed_checks": r.get("failed_checks", []),
                     "errors": r.get("errors", []),
                     "timeline": r.get("timeline"),
@@ -3612,6 +3830,12 @@ class E2ERunner:
         lines.append(f"- 核心验收判据：{CORE_ACCEPTANCE}")
         lines.append(f"- 机制：`{self.adapter.mechanism_name}`；base profile：`{self.cfg.base_profile}`；临时 debug profile：`{self.cfg.debug_profile}`")
         lines.append(f"- 任务步数：{self.cfg.task_steps}；A 复跑次数：{self.cfg.a_repeat}")
+        lines.append(f"- cleanup_ok：**{cleanup_ok}**")
+        if abort_info.get("aborted"):
+            lines.append(
+                f"- 中止后续场景（fail-fast）：after=`{abort_info.get('after')}` "
+                f"reason=`{abort_info.get('reason')}` skipped=`{abort_info.get('skipped_scenarios', [])}`"
+            )
         lines.append("")
         lines.append("## 场景逐次结论")
         for r in reports:
@@ -3622,20 +3846,49 @@ class E2ERunner:
                 f"- core: {r.get('core_criterion', CORE_ACCEPTANCE)}\n"
                 f"- timeline: `{json.dumps(r.get('timeline') or {}, ensure_ascii=False)}`"
             )
+            if r.get("root_cause"):
+                lines.append(f"- root_cause: `{r.get('root_cause')}`；failure_type: `{r.get('failure_type')}`")
+            if isinstance(r.get("failure"), dict):
+                failure = r["failure"]
+                lines.append(
+                    f"- failure: session_id=`{failure.get('session_id')}` session_name=`{failure.get('session_name')}` "
+                    f"workspace=`{failure.get('workspace')}` options=`{failure.get('options')}` "
+                    f"detected_at=`{failure.get('detected_at')}`"
+                )
+                excerpt = failure.get("pane_excerpt") or failure.get("pane") or ""
+                if excerpt:
+                    lines.append(f"- pane_excerpt: `{str(excerpt).replace('`', '')[:500]}`")
             if r.get("checks_detail", {}).get("final_text_excerpt"):
                 lines.append(f"- final_text: `{r['checks_detail']['final_text_excerpt'].replace('`', '')[:300]}`")
             lines.append("")
+        if manual_action:
+            lines.append("## 需要用户处理")
+            lines.append(f"- {manual_action}")
+            lines.append("")
         lines.append("## 清理")
+        lines.append(f"- cleanup_ok：{cleanup_ok}")
         lines.append("```json")
         lines.append(json.dumps(cleanup, ensure_ascii=False, indent=2, default=str))
         lines.append("```")
         lines.append("")
         for tag, status in zip([r.get("tag") for r in reports], statuses):
             lines.append(f"- {tag}: {status}")
+        for skipped in abort_info.get("skipped_scenarios") or []:
+            lines.append(f"- {skipped}: SKIPPED（fail-fast 中止，未执行）")
         text = "\n".join(lines) + "\n"
         with open(os.path.join(self.report_dir, "report.md"), "w", encoding="utf-8") as f:
             f.write(text)
         return text
+
+    def planned_scenarios(self) -> List[Tuple[str, str]]:
+        planned: List[Tuple[str, str]] = []
+        for sc in self.cfg.scenarios:
+            if sc == "A":
+                for i in range(1, self.cfg.a_repeat + 1):
+                    planned.append(("A", f"A{i}"))
+            elif sc in ("B", "C"):
+                planned.append((sc, sc))
+        return planned
 
     def run(self) -> int:
         cfg = self.cfg
@@ -3647,6 +3900,14 @@ class E2ERunner:
         reports: List[dict] = []
         statuses: List[str] = []
         cleanup: dict = {"ok": False}
+        planned = self.planned_scenarios()
+        abort_info: Dict[str, Any] = {
+            "aborted": False,
+            "after": None,
+            "reason": None,
+            "message": "",
+            "skipped_scenarios": [],
+        }
         try:
             try:
                 self.create_debug_profile()
@@ -3655,33 +3916,52 @@ class E2ERunner:
                 self.log(msg)
                 reports = [self.make_error_report("SETUP", "setup", [msg], now_ms())]
                 statuses = ["SETUP: FAIL"]
+                abort_info = {
+                    "aborted": True,
+                    "after": "SETUP",
+                    "reason": "setup_failed",
+                    "message": msg,
+                    "skipped_scenarios": [tag for _, tag in planned],
+                }
             if not reports:
-                for sc in cfg.scenarios:
-                    if sc == "A":
-                        for i in range(1, cfg.a_repeat + 1):
-                            tag = f"A{i}"
-                            self.log(f"开始场景 {tag}")
-                            r = self.run_busy_scenario("A", tag)
-                            reports.append(r)
-                            statuses.append(f"{tag}: {r.get('verdict')}")
-                            self.log(f"场景 {tag} 结论：{r.get('verdict')} failed={r.get('failed_checks')}")
-                    elif sc == "B":
-                        self.log("开始场景 B")
-                        r = self.run_busy_scenario("B", "B")
-                        reports.append(r)
-                        statuses.append(f"B: {r.get('verdict')}")
-                        self.log(f"场景 B 结论：{r.get('verdict')} failed={r.get('failed_checks')}")
-                    elif sc == "C":
-                        self.log("开始场景 C")
-                        r = self.run_scenario_c()
-                        reports.append(r)
-                        statuses.append(f"C: {r.get('verdict')}")
-                        self.log(f"场景 C 结论：{r.get('verdict')} failed={r.get('failed_checks')}")
+                for idx, (kind, tag) in enumerate(planned):
+                    self.log(f"开始场景 {tag}" if kind in ("A", "B") else "开始场景 C")
+                    r = self.run_scenario_c() if kind == "C" else self.run_busy_scenario(kind, tag)
+                    reports.append(r)
+                    pre_passed, pre_failed = _pre_cleanup_failure_summary(r)
+                    self.log(f"场景 {tag} 结论：{'PASS' if pre_passed else 'FAIL'} failed={pre_failed}")
+                    if not pre_passed:
+                        skipped = [t for _, t in planned[idx + 1 :]]
+                        reason = r.get("root_cause") or (pre_failed[0] if pre_failed else "scenario_failed")
+                        abort_info = {
+                            "aborted": True,
+                            "after": tag,
+                            "reason": reason,
+                            "message": f"场景 {tag} 未 PASS（{reason}），fail-fast 中止后续场景",
+                            "skipped_scenarios": skipped,
+                        }
+                        self.log(f"fail-fast：{abort_info['message']}；未执行={skipped}")
+                        break
         finally:
             self.log("执行清理：Archive→回读 archived=true→Kill→回读 running=false；临时 profile/日志/目录")
-            cleanup = self.cleanup_all()
-            self.finalize_reports(reports, cleanup)
-            summary_md = self.write_summary(reports, cleanup, statuses)
+            try:
+                cleanup = self.cleanup_all()
+            except Exception as exc:
+                cleanup = {
+                    "sessions": [],
+                    "profile": {},
+                    "debug_log": {},
+                    "work_root": {},
+                    "ok": False,
+                    "error": f"cleanup_exception: {type(exc).__name__}: {exc}",
+                }
+                self.log(f"清理异常：{type(exc).__name__}: {exc}")
+            try:
+                self.finalize_reports(reports, cleanup)
+                statuses = [f"{r.get('tag')}: {r.get('verdict')}" for r in reports]
+                self.write_summary(reports, cleanup, statuses, abort_info)
+            except Exception as exc:
+                self.log(f"写入报告失败：{type(exc).__name__}: {exc}")
         overall = (
             bool(reports)
             and all(r.get("verdict") == "PASS" for r in reports)
@@ -3692,6 +3972,8 @@ class E2ERunner:
         print(f"核心验收判据：{CORE_ACCEPTANCE}")
         for r in reports:
             print(f"- {r.get('tag')}: {r.get('verdict')} failed_checks={r.get('failed_checks', [])}")
+        if abort_info.get("aborted"):
+            print(f"中止：after={abort_info.get('after')} reason={abort_info.get('reason')} skipped={abort_info.get('skipped_scenarios')}")
         print(f"清理：{'PASS' if cleanup.get('ok') else 'FAIL'} sessions={len(cleanup.get('sessions', []))}")
         print(f"证据目录：{cfg.output_dir}")
         return 0 if overall else 1
@@ -3725,13 +4007,13 @@ def print_dry_run(cfg: Config, adapter: Adapter) -> int:
     else:
         profile_line = f"  1) 无可复制 base profile → agent-manager env set {cfg.debug_profile} 仅设置 {cfg.debug_env}（不打印值）"
     print(profile_line)
-    print(f"  2) 场景 A 连续 {cfg.a_repeat} 次独立会话：footer→任务(working+pending=0)→连发 3 条→即时采样→高频 snapshot+inbox-count→debug 事件→transcript→硬断言")
+    print(f"  2) 场景 A 连续 {cfg.a_repeat} 次独立会话：启动等待 footer（适配器启动阻塞弹窗只检测不代点，命中即停并留证）→任务(working+pending=0)→连发 3 条→即时采样→高频 snapshot+inbox-count→debug 事件→transcript→硬断言")
     print("  3) 场景 B：同流程发 1 条停止控制令，断言中段 receive、提前终止、STOPPED 标记、pending 1→0、无 idle 兜底")
     if adapter.c_mode == "hook-command":
         print("  4) 场景 C（hook-command）：移除 AM 身份环境变量，fake CLI wrapper，直接以非 AM 输入模拟调用已安装 hook（不启动真实 Codex/agy 会话），断言静默退出/零调用/无报错/无 debug 日志新增/无残留")
     else:
         print("  4) 场景 C（opencode-standalone）：移除 AM 身份环境变量，fake CLI wrapper，standalone 探针，断言零调用/零报错/无 debug 日志新增/无残留")
-    print("  5) finally 清理：每会话 Archive→回读 archived=true→Kill→回读 running=false；env rm 并 env list 确认；自建 debug 日志删除；临时目录/残留进程清理")
+    print("  5) 任一场景 setup 失败/超时/FAIL 即 fail-fast 中止后续场景；finally 清理：每会话 Archive→回读 archived=true→Kill→回读 running=false；env rm 并 env list 确认；自建 debug 日志删除；临时目录/残留进程清理")
     return 0
 
 

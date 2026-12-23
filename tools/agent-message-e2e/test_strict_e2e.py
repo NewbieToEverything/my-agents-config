@@ -564,6 +564,24 @@ class CleanupTests(unittest.TestCase):
         self.assertIsNone(cleanup["sessions"][0]["kill_rc"])
         self.assertFalse(any(c[1] == "kill" for c in runner.calls if len(c) > 1))
 
+    def test_cleanup_resolves_missing_sid_by_unique_name(self):
+        sessions = {"cccc3333": {"id": "cccc3333", "name": "n-c", "status": "finished", "running": True, "archived": False}}
+        runner = FakeCleanupRunner(sessions, {"tmp-debug-prof"})
+        e = e2e.E2ERunner(self.cfg, self.adapter, runner)
+        e.created_sessions = [{"sid": None, "name": "n-c", "tag": "A1"}]
+        e.profile_attempted = True
+        e.work_root = self.work_root
+        os.makedirs(self.work_root, exist_ok=True)
+        cleanup = e.cleanup_all()
+        self.assertTrue(cleanup["ok"], msg=cleanup)
+        entry = cleanup["sessions"][0]
+        self.assertEqual(entry["sid"], "cccc3333")
+        self.assertTrue(entry.get("sid_resolved_from_snapshot"))
+        self.assertTrue(entry["archived_confirmed"])
+        self.assertTrue(entry["running_false_confirmed"])
+        self.assertTrue(sessions["cccc3333"]["archived"])
+        self.assertFalse(sessions["cccc3333"]["running"])
+
     def test_profile_creation_redacts_values(self):
         calls = []
 
@@ -679,7 +697,7 @@ class CliTests(unittest.TestCase):
     def test_dry_run_codex_agy_no_touch(self):
         cases = [
             ("codex-am-inbox", ["CODEX_AM_INBOX_DEBUG", "codex-am-inbox.log", "AFTER_REMIND|BEFORE_DEFER", "GPT-6-Luna low", "agent_tool=codex"]),
-            ("agy-am-inbox", ["AGY_AM_INBOX_DEBUG", "agy-am-inbox.log", "BEFORE_REMIND|BEFORE_DEFER", "Gemini Helium (Low)", "agent_tool=antigravity"]),
+            ("agy-am-inbox", ["AGY_AM_INBOX_DEBUG", "agy-am-inbox.log", "BEFORE_REMIND|BEFORE_DEFER", "Gemini Neon (High)", "agent_tool=antigravity"]),
         ]
         for mechanism, expected in cases:
             with tempfile.TemporaryDirectory(prefix="strict-e2e-dry-mech-") as td:
@@ -752,7 +770,8 @@ class MechanismSelectionTests(unittest.TestCase):
         self.assertTrue(cfg.debug_log.endswith("agy-am-inbox.log"))
         self.assertEqual(cfg.expected_debug_events, ["BEFORE_REMIND|BEFORE_DEFER"])
         self.assertEqual(cfg.forbidden_debug_events, ["FAIL_OPEN_*"])
-        self.assertEqual(cfg.footer, "Gemini Helium (Low)")
+        self.assertEqual(cfg.footer, "Gemini Neon (High)")
+        self.assertEqual(e2e.DEFAULT_AGY_FOOTER, "Gemini Neon (High)")
         adapter = e2e.load_adapter(cfg)
         self.assertIsInstance(adapter, e2e.AgyAmInboxAdapter)
         self.assertEqual(adapter.c_mode, "hook-command")
@@ -805,6 +824,12 @@ class MechanismSelectionTests(unittest.TestCase):
     def test_agy_alias_explicit_agent_tool_normalized(self):
         cfg = _parse_cfg(["--mechanism", "agy-am-inbox", "--agent-tool", "agy", "--a-repeat", "3"])
         self.assertEqual(cfg.agent_tool, "antigravity")
+
+    def test_agy_footer_explicit_override(self):
+        cfg = _parse_cfg(["--mechanism", "agy-am-inbox", "--footer", "Custom Agy Footer", "--a-repeat", "3"])
+        self.assertEqual(cfg.footer, "Custom Agy Footer")
+        loader = e2e.load_adapter(cfg)
+        self.assertIsInstance(loader, e2e.AgyAmInboxAdapter)
 
 
 class CodexAgyAdapterTests(unittest.TestCase):
@@ -1233,6 +1258,333 @@ sys.exit(0)
         report = self._run_c(cfg, e2e.load_adapter(cfg))
         self.assertEqual(report["verdict"], "PASS", msg=report["failures"])
         self.assertEqual(report["checks_detail"]["hook_verification"]["source"], "explicit")
+
+
+TRUST_PANE = (
+    "Accessing workspace:\n\n"
+    "/tmp/opencode/agent-message-e2e-work-test/A1/workspace\n\n"
+    "Do you trust the contents of this project?\n\n"
+    "Antigravity CLI requires permission to read, edit, and execute files here.\n\n"
+    "> Yes, I trust this folder\n"
+    "  No, exit\n\n"
+    "  ↑/↓ Navigate · enter Confirm\n"
+    "auto · Gemini Neon (High)  5h 86% (1h01m)  weekly 49% (4d03h)  ctx 0%\n"
+)
+
+
+class FakeAgyStartupRunner(e2e.CommandRunner):
+    """Fake runner for startup/footer stages + cleanup; never touches real sessions."""
+
+    def __init__(self, pane, sid="deadbeef"):
+        self.pane = pane
+        self.sid = sid
+        self.sessions = {}
+        self.profile_names = set()
+        self.calls = []
+        self.pane_reads = 0
+
+    def run(self, argv, *, cwd=None, env=None, timeout=30.0, log_argv=None):
+        argv = [str(a) for a in argv]
+        self.calls.append({"argv": argv, "cwd": cwd, "env": env})
+        base = os.path.basename(argv[0])
+        if base == "agent-manager" and len(argv) > 1:
+            cmd = argv[1]
+            if cmd == "env" and len(argv) > 2:
+                sub = argv[2]
+                if sub == "list":
+                    return _res(argv, stdout=json.dumps([{"name": n} for n in sorted(self.profile_names)]))
+                if sub == "show":
+                    return _res(argv, stdout=json.dumps({"vars": {}}))
+                if sub == "set":
+                    self.profile_names.add(argv[3])
+                    return _res(argv)
+                if sub == "rm":
+                    self.profile_names.discard(argv[3])
+                    return _res(argv)
+            if cmd == "spawn":
+                name = argv[argv.index("--name") + 1] if "--name" in argv else ""
+                directory = argv[argv.index("--directory") + 1] if "--directory" in argv else ""
+                self.sessions[self.sid] = {
+                    "id": self.sid,
+                    "name": name,
+                    "directory": directory,
+                    "status": "idle",
+                    "running": True,
+                    "archived": False,
+                }
+                return _res(argv, stdout=json.dumps({"id": self.sid}))
+            if cmd == "read":
+                self.pane_reads += 1
+                return _res(argv, stdout=self.pane)
+            if cmd == "snapshot":
+                return _res(argv, stdout=json.dumps({"sessions": list(self.sessions.values())}))
+            if cmd == "archive" and len(argv) > 2:
+                sid = argv[2]
+                if sid in self.sessions:
+                    self.sessions[sid]["archived"] = True
+                return _res(argv)
+            if cmd == "kill" and len(argv) > 2:
+                sid = argv[2]
+                if sid in self.sessions:
+                    self.sessions[sid]["running"] = False
+                    self.sessions[sid]["status"] = "dead"
+                return _res(argv)
+        return _res(argv)
+
+
+class TrustPromptDetectionTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _parse_cfg([
+            "--mechanism", "agy-am-inbox",
+            "--debug-profile", "trust-prof",
+            "--footer-timeout", "5",
+            "--a-repeat", "3",
+        ])
+
+    def test_agy_detects_trust_prompt_case_and_newline_robust(self):
+        adapter = e2e.AgyAmInboxAdapter(self.cfg)
+        wrapped = (
+            "Accessing workspace:\n\n/tmp/ws\n\n"
+            "do you trust the\nCONTENTS of this project?\n\n"
+            "> YES, I TRUST THIS\nFOLDER\n"
+            "  No, exit\n"
+        )
+        blocker = adapter.detect_startup_blocker(wrapped)
+        self.assertIsNotNone(blocker)
+        self.assertEqual(blocker["root_cause"], "agy_workspace_trust_prompt")
+        self.assertEqual(blocker["type"], "agy_workspace_trust_prompt")
+        self.assertEqual(blocker["options"], ["Yes, I trust this folder", "No, exit"])
+        self.assertTrue(blocker["markers"])
+        self.assertIn("YES, I TRUST THIS", blocker["pane"])
+        second = adapter.detect_startup_blocker("> YES, I TRUST THIS FOLDER\n")
+        self.assertIsNotNone(second)
+        self.assertEqual(second["options"], ["Yes, I trust this folder"])
+        self.assertIsNone(adapter.detect_startup_blocker("Build · DeepSeek V4.1 Flash 1214 OpenCode Go · max\n"))
+        self.assertIsNone(adapter.detect_startup_blocker(""))
+
+        other_oc = e2e.OpenCodeAmInboxAdapter(_parse_cfg(["--a-repeat", "3"]))
+        other_codex = e2e.CodexAmInboxAdapter(_parse_cfg(["--mechanism", "codex-am-inbox", "--a-repeat", "3"]))
+        self.assertIsNone(other_oc.detect_startup_blocker(TRUST_PANE))
+        self.assertIsNone(other_codex.detect_startup_blocker(TRUST_PANE))
+
+    def test_wait_footer_detects_trust_prompt_without_input_or_bypass(self):
+        cfg = _parse_cfg([
+            "--mechanism", "agy-am-inbox",
+            "--debug-profile", "trust-prof",
+            "--footer-timeout", "30",
+            "--a-repeat", "3",
+        ])
+        adapter = e2e.AgyAmInboxAdapter(cfg)
+        runner = FakeAgyStartupRunner(TRUST_PANE)
+        e = e2e.E2ERunner(cfg, adapter, runner)
+        ok, err, blocker = e.wait_footer("deadbeef")
+        self.assertFalse(ok)
+        self.assertIn("agy_workspace_trust_prompt", err)
+        self.assertIsNotNone(blocker)
+        self.assertEqual(blocker["root_cause"], "agy_workspace_trust_prompt")
+        self.assertEqual(blocker["during"], "wait_footer")
+        self.assertIn("detected_at", blocker)
+        # Only one read (no waiting for footer despite footer text being present)
+        # and zero key/Enter/send interactions.
+        self.assertEqual(runner.pane_reads, 1)
+        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(runner.calls[0]["argv"][1], "read")
+        cmd_names = [c["argv"][1] for c in runner.calls]
+        self.assertNotIn("send", cmd_names)
+
+    def test_trust_prompt_stops_all_scenarios_preserves_evidence_and_cleans_up(self):
+        tmp = tempfile.mkdtemp(prefix="strict-e2e-trust-run-")
+        try:
+            debug_log = os.path.join(tmp, "agy-debug.log")
+            cfg = e2e.Config(
+                scenarios=["A", "B", "C"],
+                mechanism="agy-am-inbox",
+                base_profile="",
+                debug_profile="trust-prof",
+                debug_log=debug_log,
+                output_dir=os.path.join(tmp, "evidence"),
+                work_root_base=tmp,
+                run_id="trust1",
+                footer_timeout=5.0,
+                a_repeat=3,
+            ).normalized()
+            adapter = e2e.AgyAmInboxAdapter(cfg)
+            runner = FakeAgyStartupRunner(TRUST_PANE, sid="deadbeef")
+            e = e2e.E2ERunner(cfg, adapter, runner)
+            rc = e.run()
+            self.assertEqual(rc, 1)
+
+            spawn_calls = [c for c in runner.calls if c["argv"][1:2] == ["spawn"]]
+            self.assertEqual(len(spawn_calls), 1, msg=spawn_calls)
+            spawned_name = spawn_calls[0]["argv"][spawn_calls[0]["argv"].index("--name") + 1]
+            self.assertEqual(spawned_name, "msg-e2e-trust1-a1")
+            self.assertFalse(any(c["argv"][1:2] == ["send"] for c in runner.calls))
+
+            a1_dir = os.path.join(tmp, "evidence", "A1")
+            with open(os.path.join(a1_dir, "report.json"), encoding="utf-8") as fh:
+                report = json.load(fh)
+            self.assertEqual(report["verdict"], "FAIL")
+            self.assertEqual(report["root_cause"], "agy_workspace_trust_prompt")
+            self.assertEqual(report["failure_type"], "agy_workspace_trust_prompt")
+            failure = report["failure"]
+            self.assertEqual(failure["session_id"], "deadbeef")
+            self.assertEqual(failure["session_name"], "msg-e2e-trust1-a1")
+            self.assertTrue(failure["workspace"].endswith("/A1/workspace"))
+            self.assertEqual(failure["options"], ["Yes, I trust this folder", "No, exit"])
+            self.assertIn("Do you trust the contents of this project?", failure["pane"])
+            self.assertTrue(failure.get("detected_at"))
+            self.assertEqual(report["metadata"]["session_id"], "deadbeef")
+            pane_path = os.path.join(a1_dir, "pane_snapshot.txt")
+            self.assertTrue(os.path.isfile(pane_path))
+            with open(pane_path, encoding="utf-8") as fh:
+                self.assertIn("Yes, I trust this folder", fh.read())
+
+            with open(os.path.join(tmp, "evidence", "summary.json"), encoding="utf-8") as fh:
+                summary = json.load(fh)
+            self.assertEqual(summary["verdict"], "FAIL")
+            self.assertTrue(summary["cleanup_ok"])
+            self.assertTrue(summary["aborted"])
+            self.assertEqual(summary["abort"]["after"], "A1")
+            self.assertEqual(summary["abort"]["reason"], "agy_workspace_trust_prompt")
+            self.assertEqual(summary["abort"]["skipped_scenarios"], ["A2", "A3", "B", "C"])
+            self.assertIn("agy_workspace_trust_prompt", summary["root_causes"])
+            self.assertIn("手动", summary["manual_action_required"])
+            self.assertIn("重跑", summary["manual_action_required"])
+            self.assertEqual(summary["reports"][0]["root_cause"], "agy_workspace_trust_prompt")
+            self.assertEqual(summary["cleanup"]["sessions"][0]["sid"], "deadbeef")
+            self.assertTrue(summary["cleanup"]["sessions"][0]["archived_confirmed"])
+            self.assertTrue(summary["cleanup"]["sessions"][0]["running_false_confirmed"])
+            self.assertFalse(summary["cleanup"]["profile"]["present_after"])
+            self.assertTrue(summary["cleanup"]["work_root"]["removed"])
+
+            with open(os.path.join(tmp, "evidence", "report.md"), encoding="utf-8") as fh:
+                md = fh.read()
+            self.assertIn("cleanup_ok", md)
+            self.assertIn("agy_workspace_trust_prompt", md)
+            self.assertIn("需要用户处理", md)
+            self.assertIn("重跑", md)
+            self.assertIn("A2: SKIPPED", md)
+
+            self.assertTrue(runner.sessions["deadbeef"]["archived"])
+            self.assertFalse(runner.sessions["deadbeef"]["running"])
+            self.assertEqual(runner.profile_names, set())
+            self.assertFalse(os.path.exists(e.work_root))
+            self.assertFalse(os.path.exists(debug_log))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class FailFastTests(unittest.TestCase):
+    def _cfg(self, tmp, footer_timeout=0.05):
+        return e2e.Config(
+            scenarios=["A", "B", "C"],
+            mechanism="agy-am-inbox",
+            base_profile="",
+            debug_profile="ff-prof",
+            debug_log=os.path.join(tmp, "agy-debug.log"),
+            output_dir=os.path.join(tmp, "evidence"),
+            work_root_base=tmp,
+            run_id="ff1",
+            footer_timeout=footer_timeout,
+            a_repeat=3,
+        ).normalized()
+
+    def test_footer_timeout_aborts_later_scenarios_and_records_cleanup(self):
+        tmp = tempfile.mkdtemp(prefix="strict-e2e-ff-timeout-")
+        try:
+            cfg = self._cfg(tmp)
+            adapter = e2e.AgyAmInboxAdapter(cfg)
+            runner = FakeAgyStartupRunner("booting...\n", sid="beef0001")
+            e = e2e.E2ERunner(cfg, adapter, runner)
+            rc = e.run()
+            self.assertEqual(rc, 1)
+            spawn_calls = [c for c in runner.calls if c["argv"][1:2] == ["spawn"]]
+            self.assertEqual(len(spawn_calls), 1)
+            self.assertFalse(any(c["argv"][1:2] == ["send"] for c in runner.calls))
+            with open(os.path.join(tmp, "evidence", "A1", "report.json"), encoding="utf-8") as fh:
+                report = json.load(fh)
+            self.assertEqual(report["verdict"], "FAIL")
+            self.assertIsNone(report.get("root_cause"))
+            self.assertTrue(any("footer 未在" in err for err in report["errors"]))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "evidence", "A2", "report.json")))
+            with open(os.path.join(tmp, "evidence", "summary.json"), encoding="utf-8") as fh:
+                summary = json.load(fh)
+            self.assertTrue(summary["cleanup_ok"])
+            self.assertTrue(summary["aborted"])
+            self.assertEqual(summary["abort"]["skipped_scenarios"], ["A2", "A3", "B", "C"])
+            self.assertTrue(summary["cleanup"]["sessions"][0]["archived_confirmed"])
+            self.assertTrue(summary["cleanup"]["sessions"][0]["running_false_confirmed"])
+            self.assertEqual(runner.profile_names, set())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_passing_scenarios_continue_before_cleanup_placeholder(self):
+        tmp = tempfile.mkdtemp(prefix="strict-e2e-pass-planned-")
+        try:
+            cfg = self._cfg(tmp)
+            cfg.scenarios = ["A"]
+            adapter = e2e.AgyAmInboxAdapter(cfg)
+            runner = FakeAgyStartupRunner("unused", sid="beef0003")
+            e = e2e.E2ERunner(cfg, adapter, runner)
+            called = []
+
+            def fake_busy(kind, tag):
+                called.append(tag)
+                report = {
+                    "tag": tag,
+                    "kind": kind,
+                    "core_criterion": e2e.CORE_ACCEPTANCE,
+                    "checks": {"setup_ok": True, "cleanup_ok": False},
+                    "checks_detail": {},
+                    "errors": [],
+                    "timeline": {},
+                }
+                return e2e._finalize_verdict(report)
+
+            e.run_busy_scenario = fake_busy
+            e.run()
+            self.assertEqual(called, ["A1", "A2", "A3"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_any_scenario_fail_aborts_remaining_and_cleanup_ok_in_summary(self):
+        tmp = tempfile.mkdtemp(prefix="strict-e2e-ff-any-")
+        try:
+            cfg = self._cfg(tmp)
+            adapter = e2e.AgyAmInboxAdapter(cfg)
+            runner = FakeAgyStartupRunner("unused", sid="beef0002")
+            e = e2e.E2ERunner(cfg, adapter, runner)
+            called = []
+
+            def fake_busy(kind, tag):
+                called.append(tag)
+                report = {
+                    "tag": tag,
+                    "kind": kind,
+                    "core_criterion": e2e.CORE_ACCEPTANCE,
+                    "checks": {"setup_ok": False},
+                    "checks_detail": {},
+                    "errors": ["forced failure"],
+                    "timeline": {},
+                }
+                return e2e._finalize_verdict(report)
+
+            e.run_busy_scenario = fake_busy
+            rc = e.run()
+            self.assertEqual(rc, 1)
+            self.assertEqual(called, ["A1"])
+            with open(os.path.join(tmp, "evidence", "summary.json"), encoding="utf-8") as fh:
+                summary = json.load(fh)
+            self.assertTrue(summary["aborted"])
+            self.assertEqual(summary["abort"]["after"], "A1")
+            self.assertEqual(summary["abort"]["skipped_scenarios"], ["A2", "A3", "B", "C"])
+            self.assertEqual(runner.profile_names, set())
+            with open(os.path.join(tmp, "evidence", "report.md"), encoding="utf-8") as fh:
+                md = fh.read()
+            self.assertIn("cleanup_ok", md)
+            self.assertIn("A2: SKIPPED", md)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
