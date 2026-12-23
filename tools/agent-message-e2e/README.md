@@ -45,6 +45,56 @@ agy 被测 worker 的任务提示由 `AgyAmInboxAdapter.build_task_prompt` 追�
 
 核心验收判据（工具断言、证据与结论均强制写入）：**长轮次 working 期间发送多条消息，必须在当前轮次结束（idle/finished）之前由 agent 主动通过 receive 收取并清空；即使轮次结束后最终收到了消息，只要未在轮次结束前收取，一律判 FAIL，严禁依赖 agent-manager 的轮次后原生投递兜底。**
 
+## ROOT 轮询监督（文本 + 脚本）
+
+`root_watch.py` 是可选辅助监督层，只读观察自建测试会话并写本地 JSONL 事件，帮助 ROOT 及时发现 `waiting` 且 `pending>0` 的状态；`strict_e2e.py` 仍是唯一判定权威，失败/通过结论只以 `strict_e2e.py` 的 `summary.json`、各场景 `report.json` 与退出码为准，监督脚本不参与判定。
+
+### 文本运行手册
+
+1. 确保被测代码已在隔离工作树验证，主工作树与既有未跟踪文件不被触碰。
+2. 后台启动严格 E2E（例如 `agy-am-inbox`，`A×3/B/C`、`--task-steps 14`），将 stdout/stderr 写入本次运行独立的 `/tmp/opencode` 日志，并在命令结束时把退出码写入独立文件。
+3. 运行期间并行启动 `root_watch.py`，使用本次自建测试会话名前缀（默认 `msg-e2e-`），事件目录会自动创建。
+4. ROOT 定期读取事件流，重点看 `session_state` 与 `waiting_with_pending_pane`：若出现 `waiting` 且 `pending>0`，**先读 pane 留证**再判断。若为 workspace trust 弹窗（`Do you trust the contents of this project?` / `Yes, I trust this folder`），保持 `strict_e2e.py` 的 fail-fast，**不代点、不确认**，交用户处理；若仅为普通 Bash 工具授权确认，且属于本次自根测试会话与临时 workspace，则按 ROOT 规则核验精确会话、目录、命令与授权边界后由 ROOT 决定是否通过原生交互处理，并在证据中记录（新目录、越权扩权、敏感凭据或生产破坏性确认仍交用户，禁模拟审批/答复）。
+5. 运行结束后核对 `summary.json`、各场景 `report.json`、`cleanup_ok`、临时目录/profile/session 清理与生产配置哈希前后一致。
+
+### 并行命令示例
+
+```bash
+cd ~/projects/my-agents-config/tools/agent-message-e2e
+RUN_DIR=/tmp/opencode/agent-message-e2e-agy
+mkdir -p "$RUN_DIR"
+RUN_LOG="$RUN_DIR/strict_e2e.stdout.log"
+EVENTS="$RUN_DIR/root-watch-events.jsonl"
+EXITCODE_FILE="$RUN_DIR/strict_e2e.exitcode"
+
+(
+  python3 -B strict_e2e.py --mechanism agy-am-inbox \
+    --scenario A --scenario B --scenario C --a-repeat 3 --task-steps 14 \
+    --output-dir "$RUN_DIR/evidence"
+  echo $? >"$EXITCODE_FILE"
+) >"$RUN_LOG" 2>&1 &
+
+python3 -B root_watch.py --log "$RUN_LOG" --prefix msg-e2e- \
+  --events "$EVENTS" --exitcode-file "$EXITCODE_FILE" \
+  --interval 0.5 --max-seconds 1800 &
+
+# 运行期可实时查看事件（只读）
+tail -f "$EVENTS"
+```
+
+`root_watch.py` 参数：`--log` 仅记录到 `supervisor_start` 事件；`--prefix` 只匹配名称以此前缀开头且未 archived 的会话（默认 `msg-e2e-`，禁止空值以免匹配无关会话）；`--events` 为 JSONL 输出路径（父目录自动创建）；`--exitcode-file` 出现或超过 `--max-seconds` 后正常退出（退出码 0）；`--interval` 默认 0.5 秒；`--pane-throttle-seconds` 同一会话 waiting pane 抓取最小间隔默认 5 秒。事件类型：
+
+- `supervisor_start`：记录 `log` 与 `prefix`。
+- `session_state`：仅在某会话的 `status`/`running`/`pending` 变化时发出；`pending=null` 表示本次 `inbox-count` 读取失败（不崩溃、不重试风暴）。
+- `waiting_with_pending_pane`：某会话 `status=="waiting"` 且 `pending>0` 时按会话节流抓取 `agent-manager read <sid>` 尾部（最近 2000 字符）写入 `pane_tail`，用于 ROOT 留证与人工判断。
+- `supervisor_stop`：`reason` 为 `exitcode_file` 或 `max_seconds`。
+
+监督脚本**严格只读**：只调用 `agent-manager snapshot --json`、`agent-manager-cli inbox-count <sid> --head --json`、`agent-manager read <sid>`，只写本地 `--events` JSONL；不发送按键/文本、不自动批准或确认任何弹窗、不调用 `receive` 或消费 inbox、不修改生产配置/插件/state.db、不触碰前缀之外或已归档会话；外部命令超时/非零/非法 JSON 均静默容错不崩溃。离线单测见 `test_root_watch.py`（标准库 `unittest`，通过注入替身读取函数，不创建真实会话/不触网/不写生产文件）：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -B test_root_watch.py
+```
+
 ## 配置
 
 全部通过 CLI 参数配置，无配置文件；证据/日志中不写入凭据、`opencode.json`、`auth.json`、`.env` 等隐藏配置值。`--base-profile` 的变量只在进程内程序化读取用于复制，不打印。机制相关参数未显式传入时按 `--mechanism`（或 `--agent-tool` 自动选择）取默认值，显式参数始终覆盖默认值：
