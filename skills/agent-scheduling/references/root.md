@@ -15,7 +15,7 @@
 
 - 已批准范围内阶段推进、ABBA/隔离实测回归（含授权锁内）、脚本选型直接派单；**禁在阶段边界停下请示**。生产替换/启停、未授权提交推送/删分支、扩围等红线须请示。
 - 仅需新授权/不可自主裁决范围/阻塞取舍，或缺关键前置事实（入口不可达/缺失、候选产物不明、非 v2 执行者合同缺失）才暂停：立即 `sched plan request-input` 登记问题/选项，**禁硬搜或纯文本提问后 `idle`**；答复后 `sched plan resolve-input`。
-- **暂停计划**：用户要求暂停时禁翻 `--help` 或改任务状态，直接 `sched plan request-input --reason user_requested_pause` 并通知 launcher 后停下。
+- **暂停计划**：用户要求暂停时禁翻 `--help` 或改任务状态，直接 `sched plan request-input --reason user_requested_pause`；调度器自动通知 launcher，ROOT 执行后直接停下，严禁再额外调用 `send_session` 重复汇报。
 - 准备阶段约 2 分钟无执行事实即停机 `request-input`；禁无目标 grep `docs/evidence`/`/tmp` 或自发子网扫描；大输出先 `head`/`rg -l` 截断；不脱敏非秘密文件名（如 `~/.ssh` 配置文件名）。
 - 禁翻 `agent-scheduler` 源码或历史 `closeout/` 查工具能力；缺执行器/参数事实即 `sched plan request-input`。
 - **禁止轮询/等待**：按 `SKILL.md` 禁令；派单后无验收/审批/可派事项即回 `idle` 等 `sched` 5s tick（working 阻塞推送）。
