@@ -1173,9 +1173,15 @@ sys.exit(0)
         plugin_dir = os.path.join(self.tmp, "agy-plugin")
         os.makedirs(plugin_dir, exist_ok=True)
         script = os.path.join(plugin_dir, "agy_am_inbox.py")
-        self._write_hook_script(script, """
+        seen = os.path.join(self.tmp, "agy-seen-events.jsonl")
+        self._write_hook_script(script, f"""
 import json, os, sys
-payload = json.loads(sys.stdin.read() or "{}")
+payload = json.loads(sys.stdin.read() or "{{}}")
+with open({seen!r}, "a", encoding="utf-8") as fh:
+    record = {{"hookEventName": payload.get("hookEventName")}}
+    if payload.get("hookEventName") == "Stop":
+        record.update({{k: payload.get(k) for k in ("executionNum", "terminationReason", "fullyIdle", "continuationActive")}})
+    fh.write(json.dumps(record, ensure_ascii=False) + "\\n")
 if os.environ.get("AGENT_MANAGER_SESSION_ID") or os.environ.get("AM_SESSION_ID"):
     sys.stdout.write("AM-ENV-LEAK")
     sys.exit(7)
@@ -1195,10 +1201,27 @@ sys.exit(0)
         report = self._run_c(cfg, e2e.load_adapter(cfg))
         self.assertEqual(report["verdict"], "PASS", msg=report["failures"])
         self.assertTrue(report["checks"]["hook_installed_verified"])
+        self.assertTrue(report["checks"]["probe_expected_output"])
+        self.assertTrue(report["checks"]["fake_cli_not_called"])
+        self.assertTrue(report["checks"]["no_debug_log_written"])
+        self.assertTrue(report["checks"]["no_plugin_error_logged"])
+        self.assertTrue(report["checks"]["no_leftover_standalone_process"])
         self.assertEqual(report["checks_detail"]["hook_verification"]["config_events_found"],
                          ["PreInvocation", "PreToolUse", "Stop"])
-        self.assertEqual(report["checks_detail"]["probes"][0]["name"], "PreInvocation")
-        self.assertEqual(report["checks_detail"]["probes"][1]["name"], "PreToolUse")
+        probes = report["checks_detail"]["probes"]
+        self.assertEqual([p["name"] for p in probes], ["PreInvocation", "PreToolUse", "Stop"])
+        self.assertEqual(report["metadata"]["probe_names"], ["PreInvocation", "PreToolUse", "Stop"])
+        self.assertTrue(all((p["stdout"] or "").strip() == "" for p in probes))
+        with open(seen, encoding="utf-8") as fh:
+            records = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual([r["hookEventName"] for r in records], ["PreInvocation", "PreToolUse", "Stop"])
+        self.assertEqual(records[2], {
+            "hookEventName": "Stop",
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "continuationActive": False,
+        })
 
     def test_agy_hook_c_explicit_script_override(self):
         script = os.path.join(self.tmp, "custom_agy_hook.py")

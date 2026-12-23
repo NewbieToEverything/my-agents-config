@@ -1920,6 +1920,19 @@ class AgyAmInboxAdapter(Adapter):
                 }, ensure_ascii=False),
                 "env_extra": {"AGY_AM_INBOX_CLI": fake_cli},
             },
+            {
+                "name": "Stop",
+                "argv": [sys.executable, "-I", "-B", script],
+                "stdin": json.dumps({
+                    **common,
+                    "hookEventName": "Stop",
+                    "executionNum": 1,
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "continuationActive": False,
+                }, ensure_ascii=False),
+                "env_extra": {"AGY_AM_INBOX_CLI": fake_cli},
+            },
         ]
         return probes, detail
 
