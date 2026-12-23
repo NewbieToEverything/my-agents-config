@@ -955,6 +955,43 @@ class CodexAgyAdapterTests(unittest.TestCase):
         self.assertFalse(agy.is_receive_call("run_command", {"CommandLine": "agent-manager-cli inbox-count sid --head --json"}))
         self.assertFalse(agy.is_receive_call("view_file", {"CommandLine": "agent-manager-cli receive sid"}))
 
+    def test_task_prompt_agy_fixture_guidance_and_other_mechanisms_unchanged(self):
+        agy = self._agy()
+        prompt = agy.build_task_prompt(14, "E2E-A-DONE")
+        self.assertIn('agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json', prompt)
+        self.assertIn("BypassSandbox: true", prompt)
+        self.assertIn("仅当本轮收到收件箱 Hook 提醒要求排空队列时", prompt)
+        self.assertIn("未收到提醒前不要主动执行", prompt)
+        self.assertIn("不要搜索或改用绝对路径", prompt)
+        self.assertIn("不要改用绝对路径", prompt)
+        self.assertIn("不得自动确认 workspace trust 弹窗", prompt)
+        self.assertIn("不得修改生产 settings.json", prompt)
+        self.assertIn("E2E-A-DONE", prompt)
+        self.assertIn("步骤：", prompt)
+        for idx, cmd in enumerate(agy.task_commands_selected[:14], 1):
+            self.assertIn(f"{idx}. {cmd}", prompt)
+
+        agy_custom = agy.build_task_prompt(14, "CUSTOM-DONE")
+        self.assertIn("CUSTOM-DONE", agy_custom)
+
+        default_cfg = _parse_cfg(["--a-repeat", "3"])
+        codex_cfg = _parse_cfg(["--mechanism", "codex-am-inbox", "--a-repeat", "3"])
+        agy_cfg = _parse_cfg(["--mechanism", "agy-am-inbox", "--a-repeat", "3"])
+        base = e2e.Adapter(default_cfg)
+        opencode = e2e.OpenCodeAmInboxAdapter(default_cfg)
+        codex = e2e.CodexAmInboxAdapter(codex_cfg)
+        agy_base = e2e.Adapter(agy_cfg)
+        expected_opencode = base.build_task_prompt(14, "E2E-A-DONE")
+        expected_codex = e2e.Adapter(codex_cfg).build_task_prompt(14, "E2E-A-DONE")
+        self.assertEqual(opencode.build_task_prompt(14, "E2E-A-DONE"), expected_opencode)
+        self.assertEqual(codex.build_task_prompt(14, "E2E-A-DONE"), expected_codex)
+        for plain in (opencode.build_task_prompt(14, "E2E-A-DONE"), codex.build_task_prompt(14, "E2E-A-DONE")):
+            self.assertNotIn("BypassSandbox", plain)
+            self.assertNotIn("agent-manager-cli receive", plain)
+            self.assertNotIn("收件箱 Hook 提醒", plain)
+        self.assertNotEqual(prompt, agy_base.build_task_prompt(14, "E2E-A-DONE"))
+        self.assertTrue(prompt.startswith(agy_base.build_task_prompt(14, "E2E-A-DONE") + "\n"))
+
     def test_event_expression_matching(self):
         self.assertTrue(e2e._event_expr_matches("AFTER_REMIND|BEFORE_DEFER", ["AFTER_REMIND"]))
         self.assertTrue(e2e._event_expr_matches("AFTER_REMIND|BEFORE_DEFER", ["BEFORE_DEFER"]))

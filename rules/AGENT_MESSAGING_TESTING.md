@@ -43,6 +43,7 @@
 - 绝对 Fail-Open：探针/API 超时、异常、抛错、熔断上限一律放行，不拖垮任务。
 - 禁止读取/打印/写入凭据、`opencode.json`、`auth.json`、`.env` 等隐藏配置值。
 - agy 等交互式 workspace 信任弹窗只检测不代点：严禁自动确认、发送按键/Enter/点击或绕过信任（含其他权限确认）；识别后立即 fail-fast 中止当前与后续场景，保存 pane/session 结构化证据并执行完整清理，交用户手动处理信任后重跑。
+- agy 夹具提示约定：任务提示须引导被测 worker 仅在收到收件箱 Hook 提醒要求排空队列时才执行 receive，未收到提醒前不主动执行；必须原样使用裸命令 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json`，若默认沙箱阻止该命令仅对该原样裸命令启用 `BypassSandbox: true` 后重试，禁止搜索或改用绝对路径/其他等价路径并避免触发额外权限确认；提示不得要求或暗示自动确认 workspace trust 弹窗，也不得修改生产 `settings.json`/插件/权限策略。根因：生产 agy CLI 权限 allowlist 仅包含 `command(agent-manager-cli)`，裸命令在沙箱放行下命中 allowlist；绝对路径不在 allowlist 中会触发 agy Bash tool confirmation，使会话进入 `waiting` 并触发 agent-manager 原生兜底中断轮次。测试不代点确认，由夹具提示避免触发；该约定与上述 workspace trust 弹窗检测 fail-fast 相互独立、仍须保留。
 - 自动化预信任仅限 strict_e2e 自建的隔离临时 workspace：通过临时 work_root 下 PATH wrapper 调用真实 agy 并追加 `--model gemini-helium-low --effort low`（调度规则要求的 AGY 被测 worker，状态栏 footer 默认 `Gemini Helium (Low)`，保留 `--footer` 显式覆盖）与 session-only `--settings`（仅含当前测试会话精确 cwd 的 `trustedWorkspaces`，按各场景 cwd 动态取值）；不得修改生产 `settings.json`/profile，不得信任父目录或无关目录；保留上述弹窗检测 fail-fast 兜底。
 
 ## 清理规范

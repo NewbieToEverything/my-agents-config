@@ -1748,6 +1748,17 @@ class AgyAmInboxAdapter(Adapter):
     def detect_startup_blocker(self, pane_text: str) -> Optional[dict]:
         return self.detect_workspace_trust_prompt(pane_text)
 
+    def build_task_prompt(self, steps: int, done_marker: str) -> str:
+        base = super().build_task_prompt(steps, done_marker)
+        fixture_notes = "\n".join([
+            "夹具运行约定（仅约束收件箱排空方式，不改变上面的步骤与安全要求）：",
+            "- 仅当本轮收到收件箱 Hook 提醒要求排空队列时，才执行收件箱 receive 命令；未收到提醒前不要主动执行。",
+            "- 必须原样使用裸命令 agent-manager-cli receive \"$AGENT_MANAGER_SESSION_ID\" --json，不要搜索或改用绝对路径、其他等价路径或包装命令。",
+            "- 若默认沙箱阻止该命令，请仅对这一原样裸命令启用沙箱放行（BypassSandbox: true）后重试，不要改用绝对路径，也不要触发额外权限确认。",
+            "- 不得自动确认 workspace trust 弹窗，也不得修改生产 settings.json、插件或权限策略。",
+        ])
+        return f"{base}\n{fixture_notes}"
+
     @staticmethod
     def extract_command(args: Any) -> str:
         if isinstance(args, str):
