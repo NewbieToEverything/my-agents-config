@@ -29,8 +29,8 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 
 建账后主控即 `read_session` 检查 `ROOT_SID`：
 
-- 已授权有使用记录目录的普通项目 Trust：核对目录/合同/精确 pane 后直接放行；
-- 新目录、Hooks/安全设置 Trust 或扩权：交用户确认。
+- 已授权/已确认可信目录及其子目录、派生隔离 worktree 的普通目录 Trust：核对目录归属/合同/精确 pane 后直接放行；
+- 可信根与已批准项目外的陌生新目录、Hooks/安全设置 Trust 或扩权：交用户确认。
 
 ## 3. 首条合同
 

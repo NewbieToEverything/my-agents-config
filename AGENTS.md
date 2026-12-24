@@ -19,7 +19,7 @@
 - 本机 Agent Manager 管理的任务、会话生命周期与调度统一遵循 `~/projects/my-agents-config/skills/agent-scheduling/SKILL.md`（按角色读取对应 `references/*.md`；v2 `sched` 入口）。保护当前会话、main/main-*、Hermes 及无关会话；独立会话不启用调度机制。项目规则仅补本地参数或加严。
 - **收件自然呈现（严禁消费吞件）**：收到跨会话报告/消息即正常响应呈现，不套模板、不压缩摘要，idle 收件不变；前台任务中 `receive` 主动消费（已出队）后严禁以“无关”静默跳过，须当轮回复一并响应并呈现。
 - **“不打扰原则”边界**：不打扰仅指不向仍在正常执行任务的活跃会话发送无关催促消息；对已 `CLOSED` 计划回报结项的非受保护临时 ROOT，收到回报后应直接确认其已归档停止（若仍存活则按规执行归档停止），不得以“不打扰”为由搁置。
-- Agent Manager 管理的会话停在 `question`/权限/Trust 等待对话框时，`send_session` 只 `held` 不送达，禁把它当答复或等待其自动消失；按上述 `SKILL.md` 路由到 `references/root.md`，核对精确会话、目录、选项与待执行动作后由 ROOT/主控在授权边界内通过原生交互处理并回读。已批准且已用目录的普通 Trust/命令/沙箱审批可由 ROOT/主控直接放行；Hooks/安全 Trust、新目录、越权扩权、凭据敏感、生产破坏性或存疑提示交用户，禁自动确认、模拟审批或冒充无会话 caller。
+- Agent Manager 管理的会话停在 `question`/权限/Trust 等待对话框时，`send_session` 只 `held` 不送达，禁把它当答复或等待其自动消失；按上述 `SKILL.md` 路由到 `references/root.md`，核对精确会话、目录、选项与待执行动作后由 ROOT/主控在授权边界内通过原生交互处理并回读。已批准/已确认可信目录及其子目录、派生隔离 worktree 的普通目录 Trust 与既有授权内命令/沙箱审批，可由 ROOT/主控直接放行；Hooks/安全 Trust、可信根与已批准项目外的陌生新目录、越权扩权、凭据敏感、生产破坏性或存疑提示交用户，禁自动确认、模拟审批或冒充无会话 caller。
 - 使用已配置 RTK 的执行工具时，输出会被压缩；关键结果不完整时，用原始输出或退出码核实
 - Worker 只读取 `worker-contract.md` 及任务正文明确点名的专项规则；ROOT/closeout 文件中的 ROOT 分工仅约束 ROOT。当前角色、Tier 与权限以调度器固定首行声明及本代合同为准。
 - **Windows 设备优先使用高版本 PowerShell**：执行命令或脚本时优先使用已安装的最高稳定版 `pwsh`（7.x 优先于 Windows PowerShell 5.1），先核实实际版本；需要 STA/UI 时使用 `pwsh -STA`。仅在脚本明确要求 5.1 或高版本不可用时回退。脚本入口应检测可用版本，不硬编码 `powershell.exe`；不得为满足偏好擅自安装或升级 PowerShell，安装/升级须先征得用户同意。

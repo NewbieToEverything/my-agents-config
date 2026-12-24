@@ -17,7 +17,7 @@ description: Agent Manager 多会话调度：发起/接管/验收/收尾 sched �
 - 禁改 AM DB/schema，禁读取或暴露凭据、隐私及隐藏配置。
 - 上下文压缩后最小回读：主控/ROOT 读 `sched plan show`（Context > 2 KiB 再读 `STATUS.md`），Worker 读本代合同与 `sched plan show`；禁重读全套规则/历史，新事实用 `sched plan update-context` 写回。
 - 禁轮询/等待：禁 `sleep`/延时/`wait_for_session`/`wait_session`/`agent-manager wait`/循环 `sched task list`/`sched status`/`read_session`；派单后无验收/审批/可派事项即回 `idle` 等 `sched` 5s tick。
-- AM 状态/输出/弹窗用 `read_session`（MCP 或 `agent-manager read <session-id>`）；弹窗核对精确会话/目录/选项后按授权处理；安全/Hooks/新目录/扩权/凭据/生产破坏/存疑交用户，禁自动确认、模拟审批或冒充 caller。
+- AM 状态/输出/弹窗用 `read_session`（MCP 或 `agent-manager read <session-id>`）；弹窗核对精确会话/目录/选项后按授权处理（已可信上级目录或已批准项目下的子目录/派生 worktree 普通目录 Trust 由上级 Agent 直接放行）；安全/Hooks/可信根外陌生新目录/扩权/凭据/生产破坏/存疑交用户，禁自动确认、模拟审批或冒充 caller。
 - 底座硬门禁兜底：`task accept` 证据/worktree/`write_scope`、`plan close` 拦截 `OPEN` 决策、`pi`/`agy` 冷启动待命、已关单 ROOT 存活，规则不重复。
 - 子命令参数见 `sched <subcmd> --help`。
 
