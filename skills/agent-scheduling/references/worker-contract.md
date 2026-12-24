@@ -16,4 +16,4 @@
 - **测试固化**：凡为验证编写新测试（尤其实机/E2E 自动化脚本）须双轨固化——协议与边界逻辑沉淀为确定性离线单测，实机联调链路参数化、去硬编码、自带收尾清理后固化至仓库内专用目录（如 `tests/e2e/` 或 `tools/e2e/`，通过显式开关启用，严禁把可复用验证留在 `/tmp`），并通过 `--test-file` 登记；`existing` 任务须跑通既有回归并在 `--test-reason` 说明覆盖依据。
 - 回报变更/测试/退出码/产物/阻塞/证据；未测禁报 PASS。
 - 完工报告 worktree（dirty/untracked 原因），禁留中间产物。
-- 收件：见 `[AM Inbox]`/`[AM Inbox 暂缓]` 在安全步边界及时 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`；`BLOCKED` 先 `--recover`；收件自然呈现；前台主动消费后严禁以无关吞件，须当轮响应呈现内容。
+- 收件：见 `[AM Inbox]`/`[AM Inbox 暂缓]` 在安全步边界及时 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`；`BLOCKED` 先 `--recover`（收件呈现遵循全局 `AGENTS.md`）。
