@@ -2,18 +2,19 @@
 
 ## 本代任务
 - **目标/非目标：** <目标>；不做 <非目标>。
-- **对象/基线/入口：** <精确路径/对象>；基线 `<SHA/版本>`；非秘密入口 `<路径/命令>`。
+- **对象/基线/入口：** <路径/对象>；基线 `<SHA/版本>`；非秘密入口 `<路径/命令>`。
 - **写范围：** `<PATH>`（同派单 `--write-scope`）；仅改此范围。
-- **验收：** `<可直接执行并检查结果命令>`。
-- **红线：** 按合同开工，不重读全局调度文档；禁跨范围盲搜，缺前置事实即报阻塞。
+- **可执行验收：** <验证命令> → <期望结果>；必覆测试集及边界/负例 `<...>`。
+- **红线：** 按合同开工，不重读调度文档；禁盲搜，缺前置即报阻塞。
 
-合同首行（inline/frozen/pointer 必带且计预算不得裁，放不下 fail closed）为调度器固定身份：Worker/Tier/mode、直接执行本代、禁管理 sched、ROOT-only 规则仅约束 ROOT，并区分项目 write_scope、正文授权证据路径/Tier-2 run-resource/verify-resource 锁内授权。仅正文明确授权可本地 commit；push/merge/部署各需授权。Codex 本地 Git 写遇元数据只读错误在沙箱外执行。
+合同首行（inline/frozen/pointer 必带且计预算不得裁，超限 fail closed）即调度器身份：Worker/Tier/mode、直接执行本代、禁管理 sched、ROOT-only 规则仅约束 ROOT，区分写范围与正文授权证据路径/Tier-2 run-resource/verify-resource 锁内授权。仅正文明确授权可本地 commit；push/merge/部署各需授权。Codex 本地 Git 写遇元数据只读错误于沙箱外执行。
 
 - 仅做本代，不另派；专项规则不扩权。
-- 只改合同写范围内文件并保留用户修改；`write_scope` 越界由底座硬门禁兜底。
-- Worker 仅在隔离 worktree 内提交/自测，严禁直接将分支合入主仓 `main`；仅 ROOT 验收与只读冒烟通过后 fast-forward 合入 `main`。
-- 证据按合同路径交付；原始产物不入项目 Git，`task accept` 自动归档至 `state_dir/artifacts/<P>/<PLAN>/evidence/` 记 SHA-256。
-- **测试固化**：凡为验证编写新测试（尤其实机/E2E 自动化脚本）须双轨固化——协议与边界逻辑沉淀为确定性离线单测，实机联调链路参数化、去硬编码、自带收尾清理后固化至仓库内专用目录（如 `tests/e2e/` 或 `tools/e2e/`，通过显式开关启用，严禁把可复用验证留在 `/tmp`），并通过 `--test-file` 登记；`existing` 任务须跑通既有回归并在 `--test-reason` 说明覆盖依据。
-- 回报变更/测试/退出码/产物/阻塞/证据；未测禁报 PASS。
-- 完工报告 worktree（dirty/untracked 原因），禁留中间产物。
-- 收件：见 `[AM Inbox]`/`[AM Inbox 暂缓]` 在安全步边界及时 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`；`BLOCKED` 先 `--recover`（收件呈现遵循全局 `AGENTS.md`）。
+- 只改写范围内文件并保留用户修改；越界由 `write_scope` 门禁兜底。
+- Worker 仅隔离 worktree 提交/自测，禁合入主仓 `main`；仅 ROOT 验收/只读冒烟通过后 fast-forward 合入 `main`。
+- 证据按合同交付；原始产物不入 Git，`task accept` 归档至 `state_dir/artifacts/<P>/<PLAN>/evidence/` 记 SHA-256。
+- **测试固化**：新写验证（尤其实机/E2E）双轨固化：协议/边界逻辑成离线单测，实机链路参数化、去硬编码、自带清理固化至仓库专用目录（如 `tests/e2e/`/`tools/e2e/`，显式开关启用，禁留 `/tmp`），并 `--test-file` 登记；`existing` 须跑通既有回归并 `--test-reason` 说明依据。
+- 涉真机/环境 E2E 的 Tier-1 交付须含可复现 `offline_preflight` 证据：语法/AST 检查、离线单测、harness dry-run、≥1 失败路径样例。
+- 回报变更/测试/退出码/产物/阻塞/证据，未测禁报 PASS；失败/阻塞按统一字段报：`failed_gate`、`command`、`rc`、`stderr_tail`、根因归层（`harness`/`product`/`env`）、最小复现与证据路径。
+- 完工报 worktree（dirty/untracked 原因），禁留中间产物。
+- 收件：`[AM Inbox]`/`[AM Inbox 暂缓]`，安全步边界 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`；`BLOCKED` 先 `--recover`（呈现按全局 `AGENTS.md`）。

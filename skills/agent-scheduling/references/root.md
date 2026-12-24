@@ -1,59 +1,62 @@
 # ROOT 接管与推进计划
 
-仅约束 ROOT：负责拆分、派单、决策、验收、集成与收尾；专项规则不扩权。
+仅约束 ROOT：负责拆分、派单、决策、验收、集成、收尾；专项规则不扩权。
 
 ## 1. 计划与 Context
 
-- 沿用主控预建计划（不重复 `plan init`）；账本唯一权威 `~/.local/state/agent-scheduler/plans/PROJECT/PLAN.json`，`STATUS.md`、`rules/CURRENT_PHASE.md` 只读，禁手改/另建账本。
-- ROOT 记录范围/非目标/约束/决定/事实/阻塞/证据。`Context > 2 KiB` 裁至 `STATUS.md`；正文+Context ≤ 8,000 B，冻结指针 ≤ 64 KiB（Worker 先读），超限拒收。
-- CLI：`sched plan show` 显示 `Context 字节占用：<bytes>`（软上限 2 KiB）；`sched plan update-context --plan <P> --facts "f1" ...`（仅 ROOT；六字段可重复禁 JSON 数组，未传保留、传入替换）。
-- `sched status --json` 只读；`sched tick` 由 timer 每 5s 调用，禁并行 observer 或重复投递（禁轮询见 `SKILL.md`）。
-- **ROOT 接管**：配额耗尽/失联时，当前 launcher/ROOT、快照验证活跃 `main`/`main-*` 或独立操作员执行 `sched plan set-root --plan P --root-session <存活未归档非本计划 Worker> --reason '<原因>'`；旧 ROOT 失权、`root_history` 留痕，Worker 通知及决策/告警转新 ROOT 须 `set-launcher` 指向接替者。
+- 沿用主控预建计划（不重复 `plan init`）；账本唯一权威 `~/.local/state/agent-scheduler/plans/PROJECT/PLAN.json`，`STATUS.md`/`rules/CURRENT_PHASE.md` 只读，禁改/另建账本。
+- ROOT 记范围/非目标/约束/决定/事实/阻塞/证据；`Context > 2 KiB` 裁至 `STATUS.md`，正文+Context ≤ 8,000 B，冻结指针 ≤ 64 KiB（Worker 先读），超限拒收。
+- `sched plan show` 示 `Context 字节占用：<bytes>`（软上限 2 KiB）；`sched plan update-context --plan <P> --facts "f1" ...`（仅 ROOT；六字段可重复禁 JSON 数组，未传留、传入换）。
+- `sched status --json` 只读；`sched tick`（timer 每 5s），禁并行 observer/重复投递（禁轮询见 `SKILL.md`）。
+- **ROOT 接管**：配额耗尽/失联时，launcher/ROOT、快照验证活跃 `main`/`main-*` 或独立操作员执行 `sched plan set-root --plan P --root-session <存活未归档非本计划 Worker> --reason '<原因>'`；旧 ROOT 失权、`root_history` 留痕；通知/决策/告警转新 ROOT 须 `set-launcher` 指向接替者。
 
 ## 2. 自主推进与结构化决策等待
 
-- 已批准范围内阶段推进、ABBA/隔离实测回归（含授权锁内）、脚本选型直接派单；**禁在阶段边界停下请示**。生产替换/启停、未授权提交推送/删分支、扩围等红线须请示。
-- 仅需新授权/不可自主裁决范围/阻塞取舍，或缺关键前置事实（入口不可达/缺失、候选产物不明、非 v2 执行者合同缺失）才暂停：立即 `sched plan request-input` 登记问题/选项，**禁硬搜或纯文本提问后 `idle`**；答复后 `sched plan resolve-input`。
-- **暂停计划**：用户要求暂停时禁翻 `--help` 或改任务状态，直接 `sched plan request-input --reason user_requested_pause`；调度器自动通知 launcher，ROOT 执行后直接停下，严禁再额外调用 `send_session` 重复汇报。
-- 准备阶段约 2 分钟无执行事实即停机 `request-input`；禁无目标 grep `docs/evidence`/`/tmp` 或自发子网扫描；大输出先 `head`/`rg -l` 截断；不脱敏非秘密文件名（如 `~/.ssh` 配置文件名）。
-- 禁翻 `agent-scheduler` 源码或历史 `closeout/` 查工具能力；缺执行器/参数事实即 `sched plan request-input`。
+- 批准范围内阶段推进、ABBA/隔离实测回归（含授权锁内）、脚本选型直接派单，**禁阶段边界请示**；生产替换/启停、未授权提交推送/删分支、扩围等红线须请示。
+- 仅需新授权/不可自主裁决/阻塞取舍，或缺关键前置（入口不可达、候选不明、非 v2 合同缺失）才暂停：即 `sched plan request-input` 记问题/选项，**禁硬搜或纯文本提问后 `idle`**，答复后 `sched plan resolve-input`。
+- **暂停计划**：用户要求暂停时禁翻 `--help`/改任务状态，直接 `sched plan request-input --reason user_requested_pause`；调度器通知 launcher，执行后停下，禁再调 `send_session` 重复汇报。
+- 准备约 2 分钟无执行事实即停机 `request-input`；禁无目标 grep `docs/evidence`/`/tmp` 或子网扫描；大输出先 `head`/`rg -l` 截断；非秘密文件名（如 `~/.ssh` 配置文件名）不脱敏。
+- 禁翻 `agent-scheduler` 源码/历史 `closeout/` 查能力；缺执行器/参数即 `sched plan request-input`。
 
 ## 3. 派单、验收与取消
 
 具体参数以 `sched <cmd> --help` 为准，核心入口与不变式：
 
-- **执行 Worker 必须入账派发**：派发执行 Worker 必须经 `sched task submit` 入账，严禁 `agent-manager spawn` 创建账本外旁路；工具未被 `sched` 支持时立即 `request-input`。
-- **执行/编码分工红线**：派给轻量执行型 Worker（如 `pi`）的部署任务须调用仓库固定脚本，禁在 `/tmp` 手写；缺执行器时先派编码 Worker 在隔离 worktree 沉淀并单测后再部署。
-- `sched task submit --plan PLAN --task TASK --tier 1 --mode writable --base SHA --write-scope src/ --body-file TASK.md`：只读用 `--mode read-only`；依赖先登记；其余参数见 `--help`。
-- **测试固化规划**：拆解任务时须为每个新任务声明 `test_policy`：`unit`/`e2e`/`both` 覆盖新增功能、修复未覆盖回归 Bug、需编写/执行新的实机/跨端/E2E 自动化验证，须建单阶段规划测试固化任务并指定策略；`existing` 仅限纯重构、日志/文案/小配置微调且既有测试完整覆盖、未编写新验证脚本；`exempt` 仅限纯只读探针（`*-PROBE`）或纯文档/规则修订；`existing`/`exempt` 必填 `test_reason`。CLI：`--test-policy`、可重复 `--test-file`、`--test-reason`。
-- `sched task accept --plan P --task T --summary '结论' --evidence PATH`；`sched task reopen --plan P --task T [--body-file TASK.md]`：验收或重入队。底座硬门禁校验证据/worktree/`write_scope`；`accept` 按方式 2 原样归档证据至 `state_dir/artifacts/<P>/<PLAN>/evidence/` 并记 SHA-256，原始产物不进项目 Git。
-- **验收测试固化门禁**：ROOT 验收与关单前须核对——执行记录/验收证据出现临时验证/实机脚本（如 `/tmp` 脚本）或新增行为却未入库登记、未登记 `test_files`，或借 `existing`/`exempt` 绕过固化，直接判定验收不通过；`existing` 须跑通既有回归并核对 `test_reason` 覆盖依据。
-- `sched task list --plan P`；`sched task cancel --plan P --task T`：先撤资格/安全中断；需求变更时旧代取消、新代派发。
-- ROOT 必须核验 `TASK_FINISHED` 的代码/实测/证据才释放依赖；禁止仅以 `plan close` 代替逐项核验；核验覆盖全计划含前代。
-- **收尾合入**：全部任务验收 `DONE`/`PASS`、无 `OPEN` 且测试/门禁全绿后，按 `references/closeout.md` 完成合入、推送与关单回收。
+- **执行 Worker 必须入账派发**：经 `sched task submit` 入账，严禁 `agent-manager spawn` 建旁路；工具不受 `sched` 支持即 `request-input`。
+- **执行/编码分工**：轻量 Worker（如 `pi`）部署须调仓库固定脚本，禁 `/tmp` 手写；缺执行器先派编码 Worker 隔离 worktree 沉淀、单测后部署。
+- `sched task submit --plan PLAN --task TASK --tier 1 --mode writable --base SHA --write-scope src/ --body-file TASK.md`：只读用 `--mode read-only`；依赖先登记，余见 `--help`。
+- **测试固化规划**：新任务须声明 `test_policy`：`unit`/`e2e`/`both` 覆盖新增功能、未覆盖回归 Bug、新写/实机/跨端/E2E 验证，规划单阶段固化任务并指定策略；`existing` 限重构/日志/文案/小配置微调且既有测试全覆盖、无新验证脚本；`exempt` 限只读探针（`*-PROBE`）或文档/规则修订；`existing`/`exempt` 必填 `test_reason`。CLI：`--test-policy`、可重复 `--test-file`、`--test-reason`。
+- `sched task accept --plan P --task T --summary '结论' --evidence PATH`；`sched task reopen --plan P --task T [--body-file TASK.md]`：验收或重入队。底座门禁校验证据/worktree/`write_scope`；`accept` 按方式 2 归档证据至 `state_dir/artifacts/<P>/<PLAN>/evidence/` 记 SHA-256，原始产物不入 Git。
+- **验收测试固化门禁**：验收/关单前核对：证据含临时验证/实机脚本（`/tmp`）或新增行为未入库/未登记 `test_files`，或借 `existing`/`exempt` 绕过固化，即不通过；`existing` 须跑通既有回归并核对 `test_reason`。
+- `sched task list --plan P`；`sched task cancel --plan P --task T`：先撤资格/安全中断；变更按下条判据。
+- **变更必填 `--reason` 与返工复用**：`sched task reopen/cancel/block` 必传非空 `--reason`；同写范围/验收口径增量返工优先 `sched task reopen --reason "..." --reuse-worktree`（继承原 worktree/分支及上代失败摘要）；仅 Tier 变化（T1↔T2）、写范围/基线变化、需独立并行或 worktree 污染才新建任务 ID。
+- **Tier-2 前置离线预检门禁**：派 Tier-2 涉真机/环境 E2E 前，ROOT 须核验对应 Tier-1 的 `offline_preflight` 证据并在 Tier-2 合同引用证据 SHA；禁带明显语法/接线错误进真机轮次。
+- **失败包批处理与熔断**：Tier-2 失败后 ROOT 汇总结构化失败包按根因分层，同验收边界问题合并为 1 个批量 Tier-1 任务（建议单批 ≤3–5 点、每点独立证据），禁“一行报错单开新任务”与 T1↔T2 单点乒乓；同门禁连败 2 轮即暂停机械重派，先机制复盘、更新合同或前置预检。
+- ROOT 须核验 `TASK_FINISHED` 代码/实测/证据才释放依赖；禁以 `plan close` 代逐项核验，覆盖全计划含前代。
+- **收尾合入**：全部任务 `DONE`/`PASS`、无 `OPEN` 且测试/门禁全绿后，按 `references/closeout.md` 合入、推送并关单回收。
 
 ## 4. Tier-1 与 Tier-2
 
-- **Tier-1**：开发/只读/单测。linked worktree 须属目标仓库；跨仓库须分计划或指定目标树；可写任务须有 `base`/写范围；并行无冲突，越界须重新授权（越界校验由底座硬门禁兜底）。Worker 完工报告 worktree（含 dirty/untracked 原因），禁留中间产物。
-- **Tier-2**：生产/真机 ADB/Windows/凭据/服务变更。read-only 仅项目工作树/Git 不可写；正文列出的证据路径可按合同写入，已批准操作须声明资源 ID 与独占锁，仅经以下入口持锁执行。空 `write_scope` 不取消正文授权的证据/锁内操作；无明文授权禁执行。需改仓库时另开 Tier-1 writable 合同。
+- **Tier-1**：开发/只读/单测。linked worktree 须属目标仓库，跨仓须分计划或指定目标树；可写任务须有 `base`/写范围，并行无冲突、越界须重授权（底座门禁校验）；完工报 worktree（dirty/untracked 原因），禁留中间产物。
+- **Tier-2**：生产/真机 ADB/Windows/凭据/服务变更。read-only 仅项目树/Git 不可写；正文证据路径可写入；已批准操作须声明资源 ID/独占锁，仅经下列入口持锁执行；空 `write_scope` 不取消正文授权证据/锁操作，无明文授权禁执行；改仓库另开 Tier-1 writable 合同。
   `sched task run-resource --plan P --task T --generation G --resource R -- <命令>`
-  锁内复验授权/代次/身份/状态/资源；无锁即停，禁替代锁域、跳验或用 probe 冒充持锁。
-- 具体资源锁参数见 `sched task run-resource --help` 与项目本地规则。
+  锁内复验授权/代次/身份/状态/资源；无锁即停，禁替代锁域、跳验或 probe 冒充持锁。
+- 资源锁参数见 `sched task run-resource --help` 与项目本地规则。
 
 ## 5. 会话读取、弹窗与审批
 
-- **会话读取强制入口**：AM 状态/输出/弹窗用 `read_session`（MCP `agent-manager/read_session`；无 MCP 用 `agent-manager read <session-id>`）。仅 `read_session` 不可用或原生交互前核对 `am_<session_id>` 精确 pane 时用 `tmux list-panes`/`capture-pane` 辅助；交互后须用 `read_session` 回读。
-- 弹窗（`question`/Trust/权限/沙箱，由本计划 ROOT 直接处理，禁将边界内 Worker 弹窗 `request-input` 甩给 launcher 或上报用户）：
-  - `question` 时 `send_session`/队列只保持 `held` 并堆积，不送达，禁把它当答复或等其自动消失；
-  - 用 `read_session` 读选项，核对归属、目录、选项、`am_<session_id>` 精确 pane（`tmux list-panes -a`）与待执行动作后，经 `tmux send-keys` 作答并验证回到 `working`；收到 `TRUST_REQUIRED` 且属可放行边界时须在 `startup_timeout_s`（默认 120s）内及时放行，避免被 `START_TIMEOUT` 自动回收（若已被回收，条件满足后 `sched task reopen` 重开新代）；
+- **会话读取强制入口**：AM 状态/输出/弹窗用 `read_session`（MCP `agent-manager/read_session`；无 MCP 用 `agent-manager read <session-id>`）；仅不可用或交互前核对 `am_<session_id>` pane 时用 `tmux list-panes`/`capture-pane`，交互后须 `read_session` 回读。
+- 弹窗（`question`/Trust/权限/沙箱）由 ROOT 处理，禁将边界内 Worker 弹窗 `request-input` 甩给 launcher/用户：
+  - `question` 时 `send_session`/队列仅 `held` 堆积不送达，禁当答复或等它消失；
+  - 用 `read_session` 读选项，核对归属、目录、精确 pane（`tmux list-panes -a`）与待执行动作后经 `tmux send-keys` 作答，验证回到 `working`；已回收用 `sched task reopen --reason ...` 重开新代；
   - 禁冒充无会话 caller 调 `agent-manager type`，禁投凭据/敏感值或批量模糊键；`held` 关闭后查 `message_status`。
-- **放行边界**：统一遵循 `SKILL.md` 弹窗与审批边界（可放行项直接处理不请示不杀会话；仅真红线交用户项才 `request-input` 由主控转达、ROOT 核验）。
+- **放行边界**：遵循 `SKILL.md`（可放行项直接处理不请示不杀会话；仅真红线项才 `request-input` 由主控转达、ROOT 核验）。
 - 启动前核对 pane/footer；额度见 `references/models-quota.md`。
 
 ## 6. 监控、休眠与收件
 
-- `sched tick` 监测 `working` Worker：300s 未变报 `WORKER_STALLED`，1800s 报 `TASK_RUNTIME_EXCEEDED`，仅告警；ROOT 先读再定继续或 `sched task cancel`。长任务用 `--stall-timeout/--max-runtime` 调整（0 关闭）。
-- ROOT 向启动者汇报进度或发 `CLOSED` 回执用 MCP `send_session`，严禁 shell `agent-manager send`（不可逆命令审批弹窗）；已关单 ROOT 存活兜底由底座代码硬门禁负责。
-- AM 休眠禁投递；`SENDING` 已预留，不确定先查再决定取消/重开，禁重复发送。tick 聚合上报异常/完工，不催收、不代消费。
-- **收件**：启用收件插件/Hook 的会话（含 OpenCode、Codex CLI、Antigravity CLI 与 pi）收到 `[AM Inbox]`/`[AM Inbox 暂缓]`，安全步边界及时 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`（`BLOCKED` 先 `--recover`）；先控制令，无停止/变更续跑；`execute.before` 暂缓 1 次（Fail-Open 防死锁）；非 AM/无插件用原生 idle 推送（收件呈现遵循全局 `AGENTS.md`）。
-- 派发给 Worker 的极简合同模板内联 `references/worker-contract.md`。
+- `sched tick` 监测 `working` Worker：300s 未变报 `WORKER_STALLED`、1800s 报 `TASK_RUNTIME_EXCEEDED`（仅告警）；ROOT 读后定继续/`sched task cancel`；长任务调 `--stall-timeout/--max-runtime`（0 关）。
+- ROOT 向启动者汇报进度或发 `CLOSED` 回执用 MCP `send_session`，禁 shell `agent-manager send`（不可逆审批弹窗）；已关单 ROOT 存活由底座门禁兜底。
+- AM 休眠禁投递；`SENDING` 已预留，不确定先查再定取消/重开，禁重复发送。tick 聚合上报异常/完工，不催收、不代消费。
+- **收件**：收件插件/Hook 会话（OpenCode/Codex CLI/Antigravity CLI/pi）见 `[AM Inbox]`/`[AM Inbox 暂缓]`，安全步边界及时 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`（`BLOCKED` 先 `--recover`）；先控指令，无停止/变更续跑；`execute.before` 暂缓 1 次（Fail-Open 防死锁）；非 AM/无插件用原生 idle 推送（呈现按全局 `AGENTS.md`）。
+- 派发 Worker 的极简合同模板内联 `references/worker-contract.md`。
