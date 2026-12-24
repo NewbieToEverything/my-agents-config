@@ -43,11 +43,11 @@
 ## 5. 会话读取、弹窗与审批
 
 - **会话读取强制入口**：AM 状态/输出/弹窗用 `read_session`（MCP `agent-manager/read_session`；无 MCP 用 `agent-manager read <session-id>`）。仅 `read_session` 不可用或原生交互前核对 `am_<session_id>` 精确 pane 时用 `tmux list-panes`/`capture-pane` 辅助；交互后须用 `read_session` 回读。
-- 弹窗（`question`/Trust/权限/沙箱）：
+- 弹窗（`question`/Trust/权限/沙箱，由本计划 ROOT 直接处理，禁将边界内 Worker 弹窗 `request-input` 甩给 launcher 或上报用户）：
   - `question` 时 `send_session`/队列只保持 `held` 并堆积，不送达，禁把它当答复或等其自动消失；
-  - 用 `read_session` 读选项，ROOT/主控核对归属、目录、选项、`am_<session_id>` 精确 pane（`tmux list-panes -a`）与待执行动作后，经 `tmux send-keys` 作答并验证回到 `working`；
+  - 用 `read_session` 读选项，核对归属、目录、选项、`am_<session_id>` 精确 pane（`tmux list-panes -a`）与待执行动作后，经 `tmux send-keys` 作答并验证回到 `working`；收到 `TRUST_REQUIRED` 且属可放行边界时须在 `startup_timeout_s`（默认 120s）内及时放行，避免被 `START_TIMEOUT` 自动回收（若已被回收，条件满足后 `sched task reopen` 重开新代）；
   - 禁冒充无会话 caller 调 `agent-manager type`，禁投凭据/敏感值或批量模糊键；`held` 关闭后查 `message_status`。
-- **放行边界**：统一遵循 `SKILL.md` 弹窗与审批边界（可放行项直接处理不请示不杀会话；交用户项主控转达、ROOT 核验）。
+- **放行边界**：统一遵循 `SKILL.md` 弹窗与审批边界（可放行项直接处理不请示不杀会话；仅真红线交用户项才 `request-input` 由主控转达、ROOT 核验）。
 - 启动前核对 pane/footer；额度见 `references/models-quota.md`。
 
 ## 6. 监控、休眠与收件

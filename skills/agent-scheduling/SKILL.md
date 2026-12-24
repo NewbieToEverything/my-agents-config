@@ -17,7 +17,7 @@ description: Agent Manager 多会话调度：发起/接管/验收/收尾 sched �
 - 禁改 AM DB/schema（凭据、隐私及隐藏配置底线见全局 `AGENTS.md`）。
 - 上下文压缩后最小回读：主控/ROOT 读 `sched plan show`（Context > 2 KiB 再读 `STATUS.md`），Worker 读本代合同与 `sched plan show`；禁重读全套规则/历史，新事实用 `sched plan update-context` 写回。
 - 禁轮询/等待：禁 `sleep`/延时/`wait_for_session`/`wait_session`/`agent-manager wait`/循环 `sched task list`/`sched status`/`read_session`；派单后无验收/审批/可派事项即回 `idle` 等 `sched` 5s tick（working 会阻塞推送）。
-- **弹窗与审批边界**：AM 状态/输出/弹窗统一用 `read_session`（MCP 或 `agent-manager read <session-id>`）；停在 `question`/权限/Trust 时 `send_session` 只 `held` 不送达，禁当答复或干等。核对精确会话、目录归属、选项与待执行动作后按边界原生处理并回读：
+- **弹窗与审批边界**：AM 状态/输出/弹窗统一用 `read_session`（MCP 或 `agent-manager read <session-id>`）；停在 `question`/权限/Trust 时 `send_session` 只 `held` 不送达，禁当答复或干等。**谁启动谁负责**：会话的权限与 Trust 审批一律由其直接启动者负责（如 ROOT 归主控、Worker 归本计划 ROOT）；上级不越级代点，启动者禁将边界内弹窗上甩给更上级或用户。`READY_CHECK` 等待 `TRUST_REQUIRED` 期间 `startup_timeout_s`（默认 120s）不暂停倒计时，超时自动判 `FAILED/START_TIMEOUT` 并经 `reap_unsent_task` 回收旧会话（非手工关闭），故可放行项须在超时前及时处理；若因等用户确认或延误被回收，条件满足后由 ROOT `sched task reopen` 重开新代。核对精确会话、目录归属、选项与待执行动作后按边界原生处理并回读：
   - **可直接放行**：已批准/已确认可信目录及其子目录、同属可信上级目录或已批准/已登记项目下新建的派生隔离 worktree 内的普通目录 Trust（不因新建 worktree 路径视为陌生新目录），以及属既有授权（用户指示、合同、读写/构建/测试/Git 状态/差异/提交推送等）的命令/沙箱审批；仅限该目录/会话、非全局，优先单次/会话级，`always allow`/写设置仅限当前已批准目录且不扩权，禁改全局/安全设置。
   - **必须交用户本人**：可信根与已批准项目外的陌生新目录、Hooks/安全 Trust、越权/扩权/新授权、凭据/敏感信息、生产/破坏性操作、存疑/无法确认提示；预置可见终端/命令报阻塞，禁自动确认、模拟审批或冒充无会话 caller。
 - 底座硬门禁兜底：`task accept` 证据/worktree/`write_scope`、`plan close` 拦截 `OPEN` 决策、`pi`/`agy` 冷启动待命、已关单 ROOT 存活，以及 `config.json` 的 `gates.{pre_accept,pre_close}` 只读脚本（串行，非 0/超时阻断），规则不重复。

@@ -15,7 +15,7 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 - `plan init` 硬门禁：非空 `--facts`、拒 JSON 数组；六字段 `--scope`/`--non-goals`/`--constraints`/`--decisions`/`--facts`/`--blockers` 可重复。`--facts` 须写可执行事实：目标/非秘密入口、基线/候选产物、3–5 必读文件/章节、禁搜目录/网段；禁 `--allow-empty-facts`/宽泛目录清单。
 - `--root-session`/`--launcher` 必用精确会话 ID；主控必填自身 ID（或即时 `sched plan set-launcher --project <P> --plan <PLAN> --launcher <MAIN_SID>`）。
 - 绑定自身为启动者；仅成功 `sched plan init` 后会话才进入 `ACTIVE` 计划 ROOT 巡检与单跳告警（AM `spawned_by` 不自动唤醒上级；建账失败即停，不作 ROOT）。
-- **调度器只告警、主控管 `waiting`**：`ROOT_INPUT_REQUIRED` 仅单跳通知（`alert_only_not_stopped`），禁代点/自动扩权；具体放行边界与原生处理按 `SKILL.md` 弹窗与审批边界执行。
+- **调度器只告警、主控管 ROOT `waiting`**：`ROOT_INPUT_REQUIRED` 仅单跳通知（`alert_only_not_stopped`），禁代点/自动扩权；主控只处理 ROOT 自身弹窗、不越级代点 Worker（Worker 弹窗归各自 ROOT，主控写任务书也不得再加写“派生 worktree Trust 禁放行/须上报”等旧约束），放行边界按 `SKILL.md` 执行。
 - **孤儿 ROOT 补救**：未纳管 ROOT 继续调度，即用真实 `ROOT_SID`/`--launcher` 补 `sched plan init`；否则去 ROOT 定位，按普通会话明确看守人。
 - 命令统一 `sched`（支持 `--json`）；重名项目加 `--project`；参数见 `sched <subcmd> --help`。
 - 受支持工具（含 `pi`）须走 `sched task submit` 原生派单，禁 `agent-manager spawn` 绕过，未接入按阻塞上报。`plan init` 前主控须用 `sched task submit --help` 核实参数，完整命令写入 `--facts` 与项目入口卡；禁 ROOT 翻 sched 源码或历史 `closeout/`。
