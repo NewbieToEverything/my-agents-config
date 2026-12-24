@@ -1,6 +1,6 @@
 # Agent 消息机制强制 E2E 测试规则
 
-适用于任意 Agent 消息/收件/提醒/推送/自动消费/steer 机制（含 OpenCode/Codex/未来接入）。单测或纯模块测试不能替代真实隔离 E2E；不得以“最终调用过 receive”或“idle 后 AM 原生投递收到”判 PASS。
+适用于任意 Agent 消息/收件/提醒/推送/自动消费/steer 机制（含 OpenCode、Codex CLI、Antigravity CLI 与 pi，以及未来接入）。单测或纯模块测试不能替代真实隔离 E2E；不得以“最终调用过 receive”或“idle 后 AM 原生投递收到”判 PASS。
 
 ## 核心验收判据（硬性）
 

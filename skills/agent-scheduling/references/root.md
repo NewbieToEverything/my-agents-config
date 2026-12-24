@@ -58,5 +58,5 @@
 - `sched tick` 监测 `working` Worker：300s 未变报 `WORKER_STALLED`，1800s 报 `TASK_RUNTIME_EXCEEDED`，仅告警；ROOT 先读再定继续或 `sched task cancel`。长任务用 `--stall-timeout/--max-runtime` 调整（0 关闭）。
 - ROOT 向启动者汇报进度或发 `CLOSED` 回执用 MCP `send_session`，严禁 shell `agent-manager send`（不可逆命令审批弹窗）；已关单 ROOT 存活兜底由底座代码硬门禁负责。
 - AM 休眠禁投递；`SENDING` 已预留，不确定先查再决定取消/重开，禁重复发送。tick 聚合上报异常/完工，不催收、不代消费。
-- **收件**：启用收件插件/Hook 的会话（含 OpenCode、Codex CLI 与 Antigravity CLI）收到 `[AM Inbox]`/`[AM Inbox 暂缓]`，安全步边界及时 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`（`BLOCKED` 先 `--recover`）；先控制令，无停止/变更续跑；`execute.before` 暂缓 1 次（Fail-Open 防死锁）；非 AM/无插件用原生 idle 推送；收件自然呈现；前台主动消费后严禁以无关吞件，须当轮响应呈现内容；已 CLOSED 计划回报结项的非受保护临时 ROOT 收到回报后直接确认其已归档停止（仍存活则按规归档停止），不得以“不打扰”为由搁置。
+- **收件**：启用收件插件/Hook 的会话（含 OpenCode、Codex CLI、Antigravity CLI 与 pi）收到 `[AM Inbox]`/`[AM Inbox 暂缓]`，安全步边界及时 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`（`BLOCKED` 先 `--recover`）；先控制令，无停止/变更续跑；`execute.before` 暂缓 1 次（Fail-Open 防死锁）；非 AM/无插件用原生 idle 推送；收件自然呈现；前台主动消费后严禁以无关吞件，须当轮响应呈现内容；已 CLOSED 计划回报结项的非受保护临时 ROOT 收到回报后直接确认其已归档停止（仍存活则按规归档停止），不得以“不打扰”为由搁置。
 - 派发给 Worker 的极简合同模板内联 `references/worker-contract.md`。

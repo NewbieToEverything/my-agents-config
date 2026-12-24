@@ -8,9 +8,9 @@ my-agents-config 集中管理 OpenCode、Codex 和 pi 共用的全局指令、sk
 |---|---|---|
 | OpenCode | `~/.config/opencode/AGENTS.md` | `~/.agents/skills/`（兼容）、`~/.config/opencode/skills/` |
 | Codex | `~/.codex/AGENTS.md`；若存在 `~/.codex/AGENTS.override.md` 则优先且只用它 | `~/.agents/skills/` |
-| pi | `~/.pi/agent/AGENTS.md`（同目录也认 `AGENTS.override.md`、`CLAUDE.md`） | `~/.agents/skills/` |
+| pi | `~/.pi/agent/AGENTS.md`（同目录也认 `AGENTS.override.md`、`CLAUDE.md`） | `~/.pi/agent/skills/`、`~/.agents/skills/`（共享） |
 
-`~/.agents/skills/` 是三者共用的 skill 入口，因此 skill 只需链接一次；全局指令没有共用目录，必须分别为每个 Agent 建一条软链接。
+`~/.agents/skills/` 是三者共用的 skill 入口，因此通用 skill 只需链接一次；pi 还会扫描 `~/.pi/agent/skills/`（可用 `scripts/mount_pi.py` 幂等挂载 `~/.pi/agent/AGENTS.md` 与 `~/.pi/agent/skills/agent-scheduling`）。全局指令没有共用目录，必须分别为每个 Agent 建一条软链接。
 
 ## 管理内容
 
@@ -29,6 +29,7 @@ my-agents-config 集中管理 OpenCode、Codex 和 pi 共用的全局指令、sk
 | `~/.config/opencode/AGENTS.md` | `my-agents-config/AGENTS.md` |
 | `~/.codex/AGENTS.md` | `my-agents-config/AGENTS.md` |
 | `~/.pi/agent/AGENTS.md` | `my-agents-config/AGENTS.md` |
+| `~/.pi/agent/skills/<name>/` | `my-agents-config/skills/<name>/`（目前仅挂载 `agent-scheduling`） |
 | `~/.config/opencode/rules` | `my-agents-config/rules` |
 
 
@@ -54,8 +55,7 @@ rm -f ~/.pi/agent/AGENTS.md
 ln -sf ~/projects/my-agents-config/AGENTS.md ~/.config/opencode/AGENTS.md
 ln -sf ~/projects/my-agents-config/rules ~/.config/opencode/rules
 ln -sf ~/projects/my-agents-config/AGENTS.md ~/.codex/AGENTS.md
-mkdir -p ~/.pi/agent
-ln -sf ~/projects/my-agents-config/AGENTS.md ~/.pi/agent/AGENTS.md
+python3 scripts/mount_pi.py
 
 # 4. 将自定义 skill 链接到 .agents/skills/
 ln -sf ~/projects/my-agents-config/skills/* ~/.agents/skills/
@@ -64,6 +64,7 @@ ln -sf ~/projects/my-agents-config/skills/* ~/.agents/skills/
 ls -la ~/.config/opencode/ | grep -E "^l"
 ls -la ~/.codex/ | grep -E "^l"
 ls -la ~/.pi/agent/ | grep -E "^l"
+ls -la ~/.pi/agent/skills/ | grep -E "^l"
 ls -la ~/.agents/skills/ | grep -E "^l"
 ```
 
@@ -91,8 +92,7 @@ rm -f ~/.pi/agent/AGENTS.md
 ln -sf ~/projects/my-agents-config/AGENTS.md ~/.config/opencode/AGENTS.md
 ln -sf ~/projects/my-agents-config/rules ~/.config/opencode/rules
 ln -sf ~/projects/my-agents-config/AGENTS.md ~/.codex/AGENTS.md
-mkdir -p ~/.pi/agent
-ln -sf ~/projects/my-agents-config/AGENTS.md ~/.pi/agent/AGENTS.md
+python3 scripts/mount_pi.py
 
 # 4. 将自定义 skill 链接到 .agents/skills/
 ln -sf ~/projects/my-agents-config/skills/* ~/.agents/skills/
@@ -107,7 +107,15 @@ mkdir -p ~/projects/my-agents-config/skills/<skill-name>
 
 # 3. 同步到 .agents/skills/（OpenCode、Codex、pi 都会扫描，无需分别为每个 Agent 链接）
 ln -sf ~/projects/my-agents-config/skills/* ~/.agents/skills/
+# 如需同步 pi 用户技能目录（如 agent-scheduling）：
+python3 scripts/mount_pi.py
+```
 
+`scripts/mount_pi.py` 使用 Python3 标准库，幂等检查并创建 `~/.pi/agent/AGENTS.md` 与 `~/.pi/agent/skills/agent-scheduling` 软链接；发现源缺失或目标冲突（普通文件/目录/指向其他路径的软链）时拒绝覆盖并退出非零，不触碰其他配置。支持 `--repo <DIR>` 与 `--home <DIR>` 供隔离测试：
+
+```bash
+python3 scripts/mount_pi.py
+python3 tests/test_mount_pi.py
 ```
 
 ### 场景 D：只给某个 Agent 单独加规则
