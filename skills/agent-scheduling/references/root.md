@@ -33,7 +33,7 @@
 - **Tier-2 前置离线预检门禁**：派 Tier-2 涉真机/环境 E2E 前，ROOT 须核验对应 Tier-1 的 `offline_preflight` 证据并在 Tier-2 合同引用证据 SHA；禁带明显语法/接线错误进真机轮次。
 - **失败包批处理与熔断**：Tier-2 失败后 ROOT 汇总结构化失败包按根因分层，同验收边界问题合并为 1 个批量 Tier-1 任务（建议单批 ≤3–5 点、每点独立证据），禁“一行报错单开新任务”与 T1↔T2 单点乒乓；同门禁连败 2 轮即暂停机械重派，先机制复盘、更新合同或前置预检。
 - ROOT 须核验 `TASK_FINISHED` 代码/实测/证据才释放依赖；禁以 `plan close` 代逐项核验，覆盖全计划含前代。
-- **收尾合入**：全部任务 `DONE`/`PASS`、无 `OPEN` 且测试/门禁全绿后，按 `references/closeout.md` 合入、推送并关单回收。
+- **收尾合入**：计划全部任务进入终态（`DONE`/`CANCELLED`）、无 `OPEN` 决策且测试/门禁全绿后，ROOT 须立即核验并执行 `sched plan close`；若因等待外部事件（如上游 PR review/merge 或用户明确暂缓）暂不能关单，立即执行 `sched plan wait-external --reason "<具体原因>"` 登记外部等待（恢复派单需解除时可执行 `sched plan clear-wait`；`task submit`/`task reopen`/`plan close` 均自动清除该标记），待条件满足后立即执行 `sched plan close`。合入、推送与回收按 `references/closeout.md`。
 
 ## 4. Tier-1 与 Tier-2
 

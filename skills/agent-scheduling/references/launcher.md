@@ -23,6 +23,7 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 - **重开 `CLOSED`**：依次 `sched plan reopen --project <P> --plan <PLAN>` → `archive_session(..., archived=false)` + `revive_session(...)` → `send_session(...)`；禁 ROOT 复活后自行 reopen，防 `CLOSED+alive` 过渡态。
 - ROOT working 循环偏航且排队消息未消费，主控即 mid-turn steer；不可用先中断当前回合再投递。
 - **`PLAN_ROOT_PREP_TIMEOUT` 止损**：`read_session` 核对；若 ROOT 仍读文档未写 `BODY.md`，即 mid-turn `steer` 叫停，本回合写出最小 `BODY.md` 并 `sched task submit`，或 `sched plan request-input`；`steer` 不可用先中断再投递。
+- **`PLAN_CLOSEOUT_PENDING` 处置**：收到该告警先核查是否属合法外部等待，属实则通知对应 ROOT 执行 `sched plan wait-external --reason "<具体原因>"` 登记；否则督促 ROOT 立即收尾关单，不越权代关单。
 
 ## 2. 启动期 Trust 核查
 
