@@ -5,7 +5,7 @@
 ## 1. 计划与 Context
 
 - 沿用主控预建计划（不重复 `plan init`）；账本唯一权威 `~/.local/state/agent-scheduler/plans/PROJECT/PLAN.json`，`STATUS.md`/`rules/CURRENT_PHASE.md` 只读，禁改/另建账本。
-- ROOT 记范围/非目标/约束/决定/事实/阻塞/证据；`Context > 2 KiB` 裁至 `STATUS.md`，正文+Context ≤ 8,000 B，冻结指针 ≤ 64 KiB（Worker 先读），超限拒收。
+- ROOT 记范围/非目标/约束/决定/事实/阻塞/证据；单条 `facts` 精简约 300 字以内，长细节落盘仅留路径/SHA 指针；长计划每推进约 5 个任务用 `sched plan update-context` 清理归档已过时局部事实，防活跃 Context 膨胀。`Context > 2 KiB` 裁至 `STATUS.md`，正文+Context ≤ 8,000 B，冻结指针 ≤ 64 KiB（Worker 先读），超限拒收。
 - `sched plan show` 示 `Context 字节占用：<bytes>`（软上限 2 KiB）；`sched plan update-context --plan <P> --facts "f1" ...`（仅 ROOT；六字段可重复禁 JSON 数组，未传留、传入换）。
 - `sched status --json` 只读；`sched tick`（timer 每 5s），禁并行 observer/重复投递（禁轮询见 `SKILL.md`）。
 - **ROOT 接管**：配额耗尽/失联时，launcher/ROOT、快照验证活跃 `main`/`main-*` 或独立操作员执行 `sched plan set-root --plan P --root-session <存活未归档非本计划 Worker> --reason '<原因>'`；旧 ROOT 失权、`root_history` 留痕；通知/决策/告警转新 ROOT 须 `set-launcher` 指向接替者。
@@ -24,7 +24,7 @@
 
 - **执行 Worker 必须入账派发**：经 `sched task submit` 入账，严禁 `agent-manager spawn` 建旁路；工具不受 `sched` 支持即 `request-input`。
 - **执行/编码分工**：轻量 Worker（如 `pi`）部署须调仓库固定脚本，禁 `/tmp` 手写；缺执行器先派编码 Worker 隔离 worktree 沉淀、单测后部署。
-- `sched task submit --plan PLAN --task TASK --tier 1 --mode writable --base SHA --write-scope src/ --body-file TASK.md`：只读用 `--mode read-only`；依赖先登记，余见 `--help`。
+- `sched task submit --plan PLAN --task TASK --tier 1 --mode writable --base SHA --write-scope src/ --deps <任务ID> --resource <R> --body-file TASK.md`：只读用 `--mode read-only`；须规范填写 `--deps`（同时写入任务 `deps` 与 `depends_on` 字段）、`--write-scope`、`--resource`，供确定性 `brief_digest` 关联上游产物并命中作用域 `facts`/`decisions`；余见 `--help`。
 - **测试固化规划**：新任务须声明 `test_policy`：`unit`/`e2e`/`both` 覆盖新增功能、未覆盖回归 Bug、新写/实机/跨端/E2E 验证，规划单阶段固化任务并指定策略；`existing` 限重构/日志/文案/小配置微调且既有测试全覆盖、无新验证脚本；`exempt` 限只读探针（`*-PROBE`）或文档/规则修订；`existing`/`exempt` 必填 `test_reason`。CLI：`--test-policy`、可重复 `--test-file`、`--test-reason`。
 - `sched task accept --plan P --task T --summary '结论' --evidence PATH`；`sched task reopen --plan P --task T [--body-file TASK.md]`：验收或重入队。底座门禁校验证据/worktree/`write_scope`；`accept` 按方式 2 归档证据至 `state_dir/artifacts/<P>/<PLAN>/evidence/` 记 SHA-256，原始产物不入 Git。
 - **验收测试固化门禁**：验收/关单前核对：证据含临时验证/实机脚本（`/tmp`）或新增行为未入库/未登记 `test_files`，或借 `existing`/`exempt` 绕过固化，即不通过；`existing` 须跑通既有回归并核对 `test_reason`。

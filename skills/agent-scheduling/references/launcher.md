@@ -13,6 +13,9 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 
 - 临时经 `create_session`/`spawn` 拉起 OpenCode 会话禁传初始 `prompt`（防启动竞态锁默认模型）；须空启动，确认模型/footer 就绪再 `send_session`。
 - `plan init` 硬门禁：非空 `--facts`、拒 JSON 数组；六字段 `--scope`/`--non-goals`/`--constraints`/`--decisions`/`--facts`/`--blockers` 可重复。`--facts` 须写可执行事实：目标/非秘密入口、基线/候选产物、3–5 必读文件/章节、禁搜目录/网段；禁 `--allow-empty-facts`/宽泛目录清单。
+- **前置冻结验收规范**：需求边界与验收判据已明确的任务，主控在 `plan init` 前直接冻结具体验收规范（写入 `--facts` 供首任务引用），压缩 ROOT 准备期耗时；探索调研类仍由 ROOT 先查后拆。
+- **超长计划分波**：预计超过 30 个任务的跨阶段工程，按独立可验收里程碑拆为 2–3 个波次计划（如开发波、集成波、真机 E2E 波），避免单份账本与状态索引过度膨胀。
+- **同仓多 writable 计划错峰合入**：同一仓库同时有多个会推进 `main` 的可写计划时，主控统筹放行合入顺序（独立 worktree 开发可并行，合入主干串行错峰），避免并发推进 `origin/main` 触发中间集成返工。
 - `--root-session`/`--launcher` 必用精确会话 ID；主控必填自身 ID（或即时 `sched plan set-launcher --project <P> --plan <PLAN> --launcher <MAIN_SID>`）。
 - 绑定自身为启动者；仅 `sched plan init` 成功后进入 `ACTIVE` 计划巡检与单跳告警（AM `spawned_by` 不自动唤醒上级；建账失败即停，不作 ROOT）。
 - **调度器只告警、主控管 ROOT `waiting`**：`ROOT_INPUT_REQUIRED` 单跳通知（`alert_only_not_stopped`），禁代点/自动扩权；主控只处理 ROOT 自身弹窗，不越级代点 Worker（归各自 ROOT），放行按 `SKILL.md`。
