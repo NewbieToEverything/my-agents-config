@@ -15,7 +15,7 @@
 - 批准范围内阶段推进、ABBA/隔离实测回归（含授权锁内）、脚本选型直接派单，**禁阶段边界请示**；生产替换/启停、未授权提交推送/删分支、扩围等红线须请示。
 - 仅需新授权/不可自主裁决/阻塞取舍，或缺关键前置（入口不可达、候选不明、非 v2 合同缺失）才暂停：即 `sched plan request-input` 记问题/选项，**禁硬搜或纯文本提问后 `idle`**，答复后 `sched plan resolve-input`。
 - **暂停计划**：用户要求暂停时禁翻 `--help`/改任务状态，直接 `sched plan request-input --reason user_requested_pause`；调度器通知 launcher，执行后停下，禁再调 `send_session` 重复汇报。
-- 准备约 2 分钟无执行事实即停机 `request-input`；禁无目标 grep `docs/evidence`/`/tmp` 或子网扫描；大输出先 `head`/`rg -l` 截断；非秘密文件名（如 `~/.ssh` 配置文件名）不脱敏。
+- **准备期边界**：禁亲自跑全量测试套件或批量扫描全仓测试/源码，禁无目标 grep `docs/evidence`/`/tmp` 或子网扫描；只读核查限核心入口（原则上 ≤3–4 个关键文件），跨多文件盘点或基线测试须直接派只读 Worker（或并入首任务）。架构型强 ROOT 搭轻量 Worker 时，可在预算内读核心入口并拟清施工蓝图（不因“约 2 分钟无执行事实”机械一刀切）；细节偏差优先按第 3 节 `sched task reopen --reason ... --reuse-worktree` 增量纠偏。大输出先 `head`/`rg -l` 截断；非秘密文件名不脱敏。
 - 禁翻 `agent-scheduler` 源码/历史 `closeout/` 查能力；缺执行器/参数即 `sched plan request-input`。
 
 ## 3. 派单、验收与取消
