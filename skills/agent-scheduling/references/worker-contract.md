@@ -16,5 +16,6 @@
 - **测试固化**：新写验证（尤其实机/E2E）双轨固化：协议/边界逻辑成离线单测，实机链路参数化、去硬编码、自带清理固化至仓库专用目录（如 `tests/e2e/`/`tools/e2e/`，显式开关启用，禁留 `/tmp`），并 `--test-file` 登记；`existing` 须跑通既有回归并 `--test-reason` 说明依据。
 - 涉真机/环境 E2E 的 Tier-1 交付须含可复现 `offline_preflight` 证据：语法/AST 检查、离线单测、harness dry-run、≥1 失败路径样例。
 - 回报变更/测试/退出码/产物/阻塞/证据，未测禁报 PASS；失败/阻塞按统一字段报：`failed_gate`、`command`、`rc`、`stderr_tail`、根因归层（`harness`/`product`/`env`）、最小复现与证据路径。
+- **交互式认证嵌套终端**：需用户本人输入密码/2FA/交互式认证时，由本会话自建默认嵌套 AM 可见终端（MCP `create_terminal` 或 `agent-manager terminal create`，禁 `--nest=false`）跑最小必要命令至提示，停报并给出终端名、`terminal_id` 与命令待用户本人输入（暂不退场）；禁读/记/传密码或代输，仅 `read_terminal` 核对脱敏结果继续；完成或完工退场前必由本会话 `close_terminal` 验无残留（拒关他会话/非嵌套终端），无终端能力即报阻塞。
 - 完工报 worktree（dirty/untracked 原因），禁留中间产物。
 - 收件：`[AM Inbox]`/`[AM Inbox 暂缓]`，安全步边界 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`；`BLOCKED` 先 `--recover`（呈现按全局 `AGENTS.md`）。

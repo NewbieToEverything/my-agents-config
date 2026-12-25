@@ -36,7 +36,7 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 
 首条合同须写明 `project`/预建 `plan` ID；禁罗列多份必读文档，只给 2 入口：`sched plan show` 与任务唯一 runbook（ROOT 为 `references/root.md`），点名让 ROOT：
 
-- **Brief 版本绑定**：主控起草任务书（Brief）头部显式标注 `rule_base=<全局规则仓当前 HEAD 短SHA>`；禁硬拷贝/复述旧版审批/Trust 禁令，统一写“弹窗与审批边界按现役 `SKILL.md` 执行”，防规则冲突；
+- **Brief 版本绑定**：主控起草任务书（Brief）头部显式标注 `rule_base=<全局规则仓当前 HEAD 短SHA>`；禁硬拷贝/复述旧版审批/Trust 禁令，统一写“弹窗与审批边界按现役 `SKILL.md` 执行”，遇 `sudo`/交互式密码场景禁只写“立即 `request-input`”，须写按现役 `SKILL.md` 由执行者自建默认嵌套可见终端并负责收尾关闭，防规则冲突；
 - 执行 `sched plan show` 读取该计划派单，**不再重复 `sched plan init`**；只按该 runbook 推进、派单、弹窗、收件；
 - `references/closeout.md` 仅验收后收尾按需读取（含 `sched pack`、plan pin/gc 与 worktree 回收）；
 - 已锁定 `allowed_models` 时首条消息声明“已锁定模型，跳过 models-quota.md / rules/MODELS.md 与 sched quota status”；未锁定选/换模型/额度排查读 `references/models-quota.md`；

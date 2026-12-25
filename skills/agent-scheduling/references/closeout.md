@@ -6,7 +6,7 @@ ROOT 终报/归档/回收 worktree 时读。
 
 - `sched plan close --plan P` 唯一收尾门：最新任务 `DONE`/`CANCELLED`、前代 `SUPERSEDED`；先处置全树再清 Worker，失败禁标 `CLOSED`；`OPEN` 决策/证据/worktree 由底座门禁校验。
 - 关单前确认全部任务已通过 `references/root.md` 的验收与测试固化门禁。
-- ROOT 终报前须撤资格/原生中断并按 `Archive → 验 archived=true → Kill → 验 running=false` 清全代 Worker（或列阻塞/交接清单）；嵌套终端先 `close`（杀 pane/删行不 archive，验无残留）再清子归档父。
+- ROOT 终报前须撤资格/原生中断并按 `Archive → 验 archived=true → Kill → 验 running=false` 清全代 Worker（或列阻塞/交接清单）；收尾前确认各 Worker 已各自 `close_terminal` 其嵌套终端（拒关他会话终端），ROOT 关闭自身嵌套终端（含交互式认证终端，杀 pane/删行不 archive）并验无残留，不得留外部/无主终端，再清子归档父。
 - 归档/Kill ROOT 前必 `sched session check-root`；`ACTIVE` 禁直接归档/Kill，先催收/显式异常接管（inventory/清子/worktree/终父）。
 - ROOT 按 `references/root.md` 用 MCP `send_session` 发 `CLOSED` 回执。
 

@@ -50,7 +50,7 @@
   - `question` 时 `send_session`/队列仅 `held` 堆积不送达，禁当答复或等它消失；
   - 用 `read_session` 读选项，核对归属、目录、精确 pane（`tmux list-panes -a`）与待执行动作后经 `tmux send-keys` 作答，验证回到 `working`；已回收用 `sched task reopen --reason ...` 重开新代；
   - 禁冒充无会话 caller 调 `agent-manager type`，禁投凭据/敏感值或批量模糊键；`held` 关闭后查 `message_status`。
-- **放行边界**：遵循 `SKILL.md`（可放行项直接处理不请示不杀会话；仅真红线项才 `request-input` 由主控转达、ROOT 核验）。
+- **放行边界**：遵循 `SKILL.md`（可放行项直接处理不请示不杀会话；仅真红线项才 `request-input` 由主控转达、ROOT 核验）；交互式认证嵌套终端归属与清理遵循 `SKILL.md`（含交互式认证的 Worker 合同须明确该流程，验收 Worker 时核对其嵌套终端已由本会话关闭无残留）。
 - 启动前核对 pane/footer；额度见 `references/models-quota.md`。
 
 ## 6. 监控、休眠与收件
