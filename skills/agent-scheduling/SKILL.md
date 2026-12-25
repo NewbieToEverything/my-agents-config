@@ -22,7 +22,7 @@ description: Agent Manager 多会话调度：发起/接管/验收/收尾 sched �
   - **必须交用户本人**：可信根与已批准项目外的陌生新目录、Hooks/安全 Trust、越权/扩权/新授权、凭据/敏感信息、生产/破坏性操作、存疑/无法确认提示；禁自动确认、模拟审批或冒充无会话 caller。
   - **纯信息更新弹窗**：对 CLI 纯信息 What's new/版本更新提示（仅 `esc`/`ok`/`enter` 关闭提示；严格核对文本并排除 Trust/权限/安全/认证/凭据/授权/破坏性/未知提示词），由直接启动者（ROOT 对 Worker、主控对 ROOT）核对后可按 `Escape` 关闭（禁按 `Enter`/`ok` 确认）并回读确认弹窗消失回到工作界面；涉及上述排除项或无法确认仍交用户本人，严禁自动确认或绕过，不误报为 Trust/长期阻塞。
   - **交互式认证嵌套终端**：需用户本人输入密码/2FA/交互式认证（如 `sudo`）时，由执行会话自建**默认嵌套**可见终端（MCP `create_terminal` 或 `agent-manager terminal create`，禁 `--nest=false`），用 `send_terminal` 跑最小必要命令至交互提示，带精确终端名、`terminal_id` 与命令请用户本人输入（ROOT 经 `request-input` 通知，不得推给 launcher/用户开终端或清理）；禁读、记、转述密码/凭据或自动代输，仅在完成后 `read_terminal` 核对脱敏结果继续。**谁创建谁关闭**：`close_terminal` 仅可关闭本会话名下嵌套终端（拒关他会话与非嵌套终端），创建者须在认证完成/任务结束或计划收尾前 `close_terminal` 并确认无残留；仅无终端能力、需越权或无法在 AM 终端完成等真红线才报阻塞。
-- 底座硬门禁兜底：`task accept` 证据/worktree/`write_scope`、`plan close` 拦截 `OPEN` 决策、`reopen`/`cancel`/`block` 必填 `--reason` 与不可变事件审计、`pi`/`agy` 冷启动待命、已关单 ROOT 存活，以及 `config.json` 的 `gates.{pre_accept,pre_close}` 只读脚本（串行，非 0/超时阻断）。
+- 底座硬门禁兜底：`task accept` 证据/worktree/`write_scope`、`plan close` 拦截 `OPEN` 决策、`reopen`/`cancel`/`supersede`/`block` 必填 `--reason` 与不可变事件审计、`pi`/`agy` 冷启动待命、已关单 ROOT 存活，以及 `config.json` 的 `gates.{pre_accept,pre_close}` 只读脚本（串行，非 0/超时阻断）。
 - 子命令参数见 `sched <subcmd> --help`。
 
 ## 按角色/阶段路由（按需读取）
