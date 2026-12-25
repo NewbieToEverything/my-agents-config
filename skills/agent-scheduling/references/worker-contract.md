@@ -7,7 +7,7 @@
 - **可执行验收：** <验证命令> → <期望结果>；必覆测试集及边界/负例 `<...>`。
 - **红线：** 按合同开工，不重读调度文档；禁盲搜，缺前置即报阻塞。
 
-合同首行（inline/frozen/pointer 必带且计预算不得裁，超限 fail closed）即调度器身份：Worker/Tier/mode、直接执行本代、禁管理 sched、ROOT-only 规则仅约束 ROOT，区分写范围与正文授权证据路径/Tier-2 run-resource/verify-resource 锁内授权。仅正文明确授权可本地 commit；push/merge/部署各需授权。Codex 本地 Git 写遇元数据只读错误于沙箱外执行。
+合同首行（inline/frozen/pointer 必带且计预算不得裁，超限 fail closed）即调度器身份：Worker/Tier/mode、直接执行本代、禁管理 sched、ROOT-only 规则仅约束 ROOT，区分写范围与正文授权证据路径/Tier-2 run-resource/verify-resource 锁内授权。仅正文明确授权可本地 commit；push/merge/部署各需授权。在受控终端沙箱下执行 Git 命令（如 `git status`/`git diff --check`/`git commit`）或写入合同授权证据目录时，若因 linked worktree 指向主仓 `.git/worktrees` 或外部证据目录触发沙箱拦截（如报非 git 仓库、`ENOENT` 或只读文件系统），应对该受限命令在沙箱外重试（如 `BypassSandbox: true`；仅限此类路径拦截，不得泛化到任意命令），严禁因此放弃提交、跳过落证或提前停机。
 
 - 仅做本代，不另派；专项规则不扩权。
 - 只改写范围内文件并保留用户修改；越界由 `write_scope` 门禁兜底。

@@ -16,6 +16,8 @@
 - 仅需新授权/不可自主裁决/阻塞取舍，或缺关键前置（入口不可达、候选不明、非 v2 合同缺失）才暂停：即 `sched plan request-input` 记问题/选项，**禁硬搜或纯文本提问后 `idle`**，答复后 `sched plan resolve-input`。
 - **暂停计划**：用户要求暂停时禁翻 `--help`/改任务状态，直接 `sched plan request-input --reason user_requested_pause`；调度器通知 launcher，执行后停下，禁再调 `send_session` 重复汇报。
 - **准备期边界**：禁亲自跑全量测试套件或批量扫描全仓测试/源码，禁无目标 grep `docs/evidence`/`/tmp` 或子网扫描；只读核查限核心入口（原则上 ≤3–4 个关键文件），跨多文件盘点或基线测试须直接派只读 Worker（或并入首任务）。架构型强 ROOT 搭轻量 Worker 时，可在预算内读核心入口并拟清施工蓝图（不因“约 2 分钟无执行事实”机械一刀切）；细节偏差优先按第 3 节 `sched task reopen --reason ... --reuse-worktree` 增量纠偏。大输出先 `head`/`rg -l` 截断；非秘密文件名不脱敏。
+- **准备期禁写/禁发布/禁本地实验**：ROOT 在准备期严禁执行任何带副作用的写入、发布、宿主进程排查或本地实验命令（如 `git push`/打 tag、手写 `python3 -c` 运行时实验），此类验证与实验一律拆入隔离 worktree 交由 Worker 执行（限定准备期，不与收尾阶段 `closeout.md` 的合入/推送冲突）。
+- **终态前禁读 `closeout.md`**：全部任务进入终态前禁止提前读取 `references/closeout.md`，仅在真正进入收尾阶段时按需加载，避免无关阶段规则占满前期上下文。
 - 禁翻 `agent-scheduler` 源码/历史 `closeout/` 查能力；缺执行器/参数即 `sched plan request-input`。
 
 ## 3. 派单、验收与取消
