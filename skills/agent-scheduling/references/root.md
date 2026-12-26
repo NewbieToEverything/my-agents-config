@@ -61,5 +61,7 @@
 - `sched tick` 监测 `working` Worker：300s 未变报 `WORKER_STALLED`、1800s 报 `TASK_RUNTIME_EXCEEDED`（仅告警）；ROOT 读后定继续/`sched task cancel`；长任务调 `--stall-timeout/--max-runtime`（0 关）。
 - ROOT 向启动者汇报进度或发 `CLOSED` 回执用 MCP `send_session`，禁 shell `agent-manager send`（不可逆审批弹窗）；已关单 ROOT 存活由底座门禁兜底。
 - AM 休眠禁投递；`SENDING` 已预留，不确定先查再定取消/重开，禁重复发送。tick 聚合上报异常/完工，不催收、不代消费。
+- **低配额预警（`ROOT_QUOTA_LOW` / `[配额低水位预警]`）处置**：收到达到配置低水位阈值的预警时，禁强杀在途 Worker，禁高频轮询耗尽剩余额度。若仅剩极小收口且能在耗尽前安全完成，直接收尾关单；若仍剩合入/推送/台账收尾或后续波次、有触顶硬冻结风险，则冻结新的非必要派发，整理最小交接清单（已完成任务、待办收尾/合入项、目标分支与证据路径），向主控发单次交接申请后静待切换，严禁自行拉起替代 ROOT。
+- **锁模边界与运行期 `WAIT_QUOTA` / `QUOTA_UNKNOWN` 异常兜底**：“模型锁定 / 跳过选模额度调研”仅跳过前期模型选型与自动退让调研，不豁免运行期配额门禁或持续阻塞处置。常规瞬态 `READY_CHECK` / `WAIT_QUOTA` 由调度器按配置的重试窗口自动定向刷新推进，ROOT 不应高频轮询抢刷；若异常持续未自愈、出现明显过期快照，或收到 `PLAN_ROOT_STAGNANT` / 主控唤醒核查，须查看任务状态与快照新鲜度，必要时执行一次定向 `sched quota refresh --only <provider>` 并回读状态，确属额度耗尽或无法恢复时立即 `sched plan request-input` 上报，禁无限空等。
 - **收件**：收件插件/Hook 会话（OpenCode/Codex CLI/Antigravity CLI/pi）见 `[AM Inbox]`/`[AM Inbox 暂缓]`，安全步边界及时 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`（`BLOCKED` 先 `--recover`）；先控指令，无停止/变更续跑；`execute.before` 暂缓 1 次（Fail-Open 防死锁）；非 AM/无插件用原生 idle 推送（呈现按全局 `AGENTS.md`）。
 - 派发 Worker 的极简合同模板内联 `references/worker-contract.md`。

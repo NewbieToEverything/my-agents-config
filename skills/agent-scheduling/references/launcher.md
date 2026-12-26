@@ -27,6 +27,8 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 - ROOT working 循环偏航且排队消息未消费，主控即 mid-turn steer；不可用先中断当前回合再投递。
 - **`PLAN_ROOT_PREP_TIMEOUT` 止损**：`read_session` 核对；若 ROOT 仍读文档未写 `BODY.md`，即 mid-turn `steer` 叫停，本回合写出最小 `BODY.md` 并 `sched task submit`，或 `sched plan request-input`；`steer` 不可用先中断再投递。
 - **`PLAN_CLOSEOUT_PENDING` 处置**：收到该告警先核查是否属合法外部等待，属实则通知对应 ROOT 执行 `sched plan wait-external --reason "<具体原因>"` 登记；否则督促 ROOT 立即收尾关单，不越权代关单。
+- **`PLAN_ROOT_STAGNANT` 核查口径**：该告警只告警不停机，且底座已豁免调度器托管在途/等待态（`SPAWNING`、`READY_CHECK`、`SENDING`、`WAIT_QUOTA` 等；全终态待关单另归 `PLAN_CLOSEOUT_PENDING`）。收到即代表计划大概率卡在需人工/ROOT 介入的非终态节点（待验收、阻塞、待信任、配额停机或无任务空等），应定向核查并唤醒或介入，禁被动空等。
+- **低配额预警与额度池分流接力**：收到 `ROOT_QUOTA_LOW` 通知或活跃 ROOT 交接申请时，优先核查是否存在其他健康可用的配额池/profile；确认需接力时，经 `sched plan spawn-root` 或 `sched plan set-root --reason ...` 切至健康额度池 profile 接管既有计划（复用原账本与证据目录，严禁重置已验收任务状态），待新 ROOT 确认接手后再归档停机旧 ROOT；若旧 ROOT 仅剩瞬时收口或无替代池，禁频繁插话催促以免耗尽其最后额度。
 
 ## 2. 启动期 Trust 核查
 
@@ -39,5 +41,5 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 - **Brief 版本绑定**：主控起草任务书（Brief）头部显式标注 `rule_base=<全局规则仓当前 HEAD 短SHA>`；禁硬拷贝/复述旧版审批/Trust 禁令，统一写“弹窗与审批边界按现役 `SKILL.md` 执行”，遇 `sudo`/交互式密码场景禁只写“立即 `request-input`”，须写按现役 `SKILL.md` 由执行者自建默认嵌套可见终端并负责收尾关闭，防规则冲突；
 - 执行 `sched plan show` 读取该计划派单，**不再重复 `sched plan init`**；只按该 runbook 推进、派单、弹窗、收件；
 - `references/closeout.md` 仅验收后收尾按需读取（含 `sched pack`、plan pin/gc 与 worktree 回收）；
-- 已锁定 `allowed_models` 时首条消息声明“已锁定模型，跳过 models-quota.md / rules/MODELS.md 与 sched quota status”；未锁定选/换模型/额度排查读 `references/models-quota.md`；
+- 已锁定 `allowed_models` 时首条消息声明“已锁定模型，仅跳过前期选模与退让调研（models-quota.md / rules/MODELS.md 与 sched quota status），不豁免运行期 `WAIT_QUOTA` / `QUOTA_UNKNOWN` 异常阻塞处置”；未锁定选/换模型/额度排查读 `references/models-quota.md`；
 - **收尾与归档 ROOT（“不打扰”边界）**：指示 ROOT 用 MCP `send_session` 回复启动者；“不打扰”仅指不向正常执行的活跃会话发无关催促；已 `CLOSED` 计划回报结项的非受保护临时 ROOT，收到回报即确认归档停止（核验 `sched plan show` 为 `CLOSED` 且 Worker 已清，若仍存活立即 `archive + kill`，不因缺回信久等，禁以“不打扰”搁置）。
