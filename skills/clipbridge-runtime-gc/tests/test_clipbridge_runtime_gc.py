@@ -433,6 +433,46 @@ class RuntimeGcTests(unittest.TestCase):
         self.assertIn(("tmux_kill_session", str(outer_sock), "work-ssh"), backend.calls)
         self.assertTrue(out_drop["dropped_tmux"][0]["ok"])
 
+    def test_outdated_pty_wrap_notes_distinguish_ssh_and_local_terminal(self):
+        # ssh_bound=True: ppid>1 under sshd chain still reports active SSH binding.
+        # ssh_bound=False: ppid>1 (local desktop terminal) reports active local terminal.
+        procs = {
+            700: self.proc(700, 1, "sshd-session"),
+            701: self.proc(701, 700, "bash"),
+            702: self.proc(702, 701, "python3", argv=("python3", self.old_pty)),
+            800: self.proc(800, 1, "bash"),
+            801: self.proc(801, 800, "python3", argv=("python3", self.old_pty)),
+        }
+        report = gc.inspect_runtime(
+            FakeBackend(),
+            current_root=self.cur,
+            procs=procs,
+            server_sockets={},
+            uptime_s=1000.0,
+            clk_tck=100,
+        )
+        by_pid = {item.pid: item for item in report["items"]}
+        ssh_item = by_pid[702]
+        self.assertEqual(ssh_item.version_status, "outdated")
+        self.assertEqual(ssh_item.category, "outdated_ssh_pty_wrap")
+        self.assertTrue(ssh_item.ssh_bound)
+        self.assertEqual(ssh_item.action, "manual_session_action")
+        self.assertIn("绑定活跃 SSH", ssh_item.note)
+
+        local_item = by_pid[801]
+        self.assertEqual(local_item.version_status, "outdated")
+        self.assertEqual(local_item.category, "outdated_ssh_pty_wrap")
+        self.assertGreater(local_item.ppid, 1)
+        self.assertFalse(local_item.ssh_bound)
+        self.assertEqual(local_item.action, "manual_session_action")
+        self.assertEqual(local_item.skip_reason, "outdated_pty_wrap")
+        self.assertIn("活跃本机终端", local_item.note)
+        self.assertIn("直接杀会关闭终端", local_item.note)
+        self.assertIn("不自动杀死", local_item.note)
+        self.assertIn("detach tmux", local_item.note)
+        self.assertIn("关闭旧窗口", local_item.note)
+        self.assertIn("重开终端", local_item.note)
+
     def test_identity_guard_skips_reused_pid(self):
         fake_rec = self.proc(999, 1, "python3", start=2000)
         with patch.object(gc, "_read_proc_stat", return_value=fake_rec), \

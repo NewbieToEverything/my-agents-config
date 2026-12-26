@@ -1006,7 +1006,7 @@ def inspect_runtime(
                         )
                     )
                 else:
-                    note = "旧版 clipbridge-pty-wrap，不自动杀死（避免中断该会话终端）；请由用户重启该会话或等待重连切新版。"
+                    note = "绑定活跃本机终端（直接杀会关闭终端），不自动杀死；请先 detach tmux 再关闭旧窗口/重开终端以切到新版。"
                 items.append(RuntimeItem(
                     kind="pty_wrap",
                     pid=rec.pid, ppid=rec.ppid, starttime_ticks=rec.starttime_ticks,
