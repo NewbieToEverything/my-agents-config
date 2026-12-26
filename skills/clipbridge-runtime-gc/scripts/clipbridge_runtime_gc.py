@@ -439,12 +439,39 @@ def _discover_tmux_socket(server_pid: int, listening: dict[int, Path]) -> Path |
     return next(iter(sockets)) if len(sockets) == 1 else None
 
 
-def _run_cmd(argv: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
+def _am_cli_env() -> dict[str, str]:
+    """Build the minimal environment for Agent Manager CLI invocations.
+
+    Short-lived CLI commands such as ``archive``/``kill``/``revive`` dispatch
+    Agent Manager lifecycle hooks in their own process.  Keep the user-systemd
+    bus coordinates so hook commands can reach ``systemctl --user`` even when
+    the caller's environment was otherwise stripped; do not forward unrelated
+    caller variables.
+    """
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": str(Path.home()),
         "LC_ALL": "C",
     }
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime_dir:
+        candidate = Path("/run/user") / str(os.getuid())
+        if candidate.is_dir():
+            runtime_dir = str(candidate)
+    if runtime_dir:
+        env["XDG_RUNTIME_DIR"] = runtime_dir
+    bus_address = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    if not bus_address and runtime_dir:
+        bus_socket = Path(runtime_dir) / "bus"
+        if bus_socket.exists():
+            bus_address = "unix:path=" + str(bus_socket)
+    if bus_address:
+        env["DBUS_SESSION_BUS_ADDRESS"] = bus_address
+    return env
+
+
+def _run_cmd(argv: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
+    env = _am_cli_env()
     return subprocess.run(
         argv,
         stdin=subprocess.DEVNULL,

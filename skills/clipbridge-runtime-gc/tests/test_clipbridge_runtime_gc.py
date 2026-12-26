@@ -558,6 +558,49 @@ class RuntimeGcTests(unittest.TestCase):
             [["agent-manager", "--instance", "inst-a", "revive", "sid_x", "--json"]],
         )
 
+    def test_run_cmd_forwards_user_bus_env_without_leaking_other_vars(self):
+        captured = {}
+
+        def fake_run(argv, **kwargs):
+            captured["argv"] = list(argv)
+            captured.update(kwargs)
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with patch.dict(os.environ, {
+            "PATH": "/custom/bin:/usr/bin",
+            "XDG_RUNTIME_DIR": "/run/user/4242",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/4242/bus",
+            "SECRET_TOKEN": "must-not-leak",
+            "AGENT_MANAGER_SESSION_ID": "sid_should_not_leak",
+        }, clear=True), patch.object(gc.subprocess, "run", side_effect=fake_run):
+            proc = gc._run_cmd(["agent-manager", "snapshot", "--json"])
+        self.assertEqual(proc.returncode, 0)
+        env = captured["env"]
+        self.assertEqual(env["PATH"], "/custom/bin:/usr/bin")
+        self.assertEqual(env["LC_ALL"], "C")
+        self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/4242")
+        self.assertEqual(
+            env["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/4242/bus")
+        self.assertNotIn("SECRET_TOKEN", env)
+        self.assertNotIn("AGENT_MANAGER_SESSION_ID", env)
+
+    def test_run_cmd_omits_bus_env_when_unavailable(self):
+        captured = {}
+
+        def fake_run(argv, **kwargs):
+            captured.update(kwargs)
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with patch.dict(os.environ, {
+            "PATH": "/usr/bin:/bin", "HOME": "/tmp/home",
+        }, clear=True), \
+                patch.object(gc.os, "getuid", return_value=999999), \
+                patch.object(gc.subprocess, "run", side_effect=fake_run):
+            gc._run_cmd(["agent-manager", "snapshot", "--json"])
+        env = captured["env"]
+        self.assertNotIn("XDG_RUNTIME_DIR", env)
+        self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", env)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
