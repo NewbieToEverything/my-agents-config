@@ -268,28 +268,125 @@ def classify_target_proc(rec: ProcRecord) -> tuple[str | None, str | None]:
     return None, None
 
 
-def evaluate_version(script_path: str | None, current_root: Path | None) -> tuple[str, str]:
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _dir_deploy_epoch(path: Path) -> float | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return float(st.st_mtime) if st.st_mtime > 0 else None
+
+
+def _version_timeline(current_root: Path) -> list[tuple[float, Path]] | None:
+    """Return [(deploy_epoch, version_dir)] sorted ascending, or None if unreliable.
+
+    ClipBridge installs each release under versions/<id> and switches the
+    mutable `current` symlink afterwards. Directory mtime marks deployment
+    completion; it is used to resolve which release was active when a
+    symlink-launched process started.
+    """
+    current_deploy = _dir_deploy_epoch(current_root)
+    if current_deploy is None:
+        return None
+    timeline: list[tuple[float, Path]] = []
+    try:
+        siblings = list(current_root.parent.iterdir())
+    except OSError:
+        siblings = []
+    for entry in siblings:
+        if entry == current_root:
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_mtime <= 0:
+            continue
+        if not (
+            (entry / "clipbridge_server").is_dir()
+            or (entry / "linux" / "clipbridge_server").is_dir()
+        ):
+            continue
+        timeline.append((float(st.st_mtime), entry))
+    timeline.append((current_deploy, current_root))
+    timeline.sort(key=lambda item: (item[0], str(item[1])))
+    return timeline
+
+
+def evaluate_version(
+    script_path: str | None,
+    current_root: Path | None,
+    *,
+    proc_start_epoch: float | None = None,
+) -> tuple[str, str]:
     if not script_path:
         return "unknown", "unknown"
     if script_path.startswith("module:"):
         return "unknown", script_path
-    p = Path(script_path)
+    arg_path = Path(os.path.expanduser(script_path))
+    raw = Path(os.path.abspath(str(arg_path)))
     try:
-        resolved = p.resolve(strict=True)
+        resolved = arg_path.resolve(strict=True)
         exists = True
     except OSError:
-        resolved = p
+        resolved = raw
         exists = False
-    label = redact_home(str(resolved))
+    label = redact_home(str(raw if raw != resolved else resolved))
     if not exists:
-        return "outdated", label + " (deleted)"
+        label += " (deleted)"
     if current_root is None:
         return "unknown", label
-    try:
-        resolved.relative_to(current_root)
-        return "current", label
-    except ValueError:
+    cur = Path(os.path.abspath(str(current_root)))
+    if not exists:
         return "outdated", label
+    # Direct invocation via a version directory does not involve a mutable symlink.
+    if _is_within(raw, cur):
+        return "current", label
+    versions_dir = cur.parent
+    if _is_within(raw, versions_dir):
+        rel = raw.relative_to(versions_dir)
+        if rel.parts and rel.parts[0] != cur.name:
+            return "outdated", label
+        return "current", label
+    if not _is_within(resolved, cur):
+        return "outdated", label
+    # Launch path traversed a mutable symlink (`current` / `~/.local/bin/...`).
+    # resolve() at scan time always points at the newest release, so use the
+    # process start time and release deployment timestamps instead.
+    if proc_start_epoch is None:
+        return "unknown", label
+    timeline = _version_timeline(cur)
+    if not timeline:
+        return "unknown", label
+    active: tuple[float, Path] | None = None
+    for deploy_epoch, version_dir in timeline:
+        if deploy_epoch <= proc_start_epoch:
+            active = (deploy_epoch, version_dir)
+        else:
+            break
+    if active is None:
+        return "unknown", label
+    if active[1] == cur:
+        return "current", label
+    return "outdated", label
+
+
+def _proc_start_epoch(rec: ProcRecord, uptime_s: float, clk_tck: int, now_epoch: float) -> float | None:
+    if uptime_s <= 0 or clk_tck <= 0:
+        return None
+    age = uptime_s - rec.starttime_ticks / clk_tck
+    if age < 0:
+        return None
+    return now_epoch - age
 
 
 def _net_unix_listening() -> dict[int, Path]:
@@ -610,10 +707,12 @@ def inspect_runtime(
     server_sockets: dict[int, Path] | None = None,
     uptime_s: float | None = None,
     clk_tck: int | None = None,
+    now_epoch: float | None = None,
 ) -> dict[str, Any]:
     procs = scan_user_procs() if procs is None else procs
     uptime_s = _read_uptime_s() if uptime_s is None else uptime_s
     clk_tck = _clk_tck() if clk_tck is None else clk_tck
+    now_epoch = time.time() if now_epoch is None else now_epoch
     children = _children_map(procs)
 
     if server_sockets is None:
@@ -640,7 +739,10 @@ def inspect_runtime(
         kind, script_path = classify_target_proc(rec)
         if kind is None:
             continue
-        ver_status, script_label = evaluate_version(script_path, current_root)
+        proc_start_epoch = _proc_start_epoch(rec, uptime_s, clk_tck, now_epoch)
+        ver_status, script_label = evaluate_version(
+            script_path, current_root, proc_start_epoch=proc_start_epoch,
+        )
         age_s = _proc_age_s(rec, uptime_s, clk_tck)
 
         if kind == "mcp_stdio":
@@ -659,15 +761,27 @@ def inspect_runtime(
 
             row = am_sessions.get(am_sid) if am_sid else None
             if rec.ppid == 1:
-                items.append(RuntimeItem(
-                    kind="mcp_stdio",
-                    pid=rec.pid, ppid=rec.ppid, starttime_ticks=rec.starttime_ticks,
-                    age_s=age_s, version_status=ver_status, script_label=script_label,
-                    category="orphan_or_dead_mcp", action="auto_reap",
-                    session_name=f"(无主孤儿 MCP · pid {rec.pid})",
-                    session_source="none",
-                    note="ppid=1，父 Agent Host 已退出，可安全自动回收",
-                ))
+                if ver_status == "unknown":
+                    items.append(RuntimeItem(
+                        kind="mcp_stdio",
+                        pid=rec.pid, ppid=rec.ppid, starttime_ticks=rec.starttime_ticks,
+                        age_s=age_s, version_status=ver_status, script_label=script_label,
+                        category="unknown_version_mcp", action="skip_report",
+                        session_name=f"(无主孤儿 MCP · pid {rec.pid})",
+                        session_source="none",
+                        skip_reason="version_unknown",
+                        note="无法可靠判定运行版本（版本历史/时间缺失），保守不自动回收，请人工核实",
+                    ))
+                else:
+                    items.append(RuntimeItem(
+                        kind="mcp_stdio",
+                        pid=rec.pid, ppid=rec.ppid, starttime_ticks=rec.starttime_ticks,
+                        age_s=age_s, version_status=ver_status, script_label=script_label,
+                        category="orphan_or_dead_mcp", action="auto_reap",
+                        session_name=f"(无主孤儿 MCP · pid {rec.pid})",
+                        session_source="none",
+                        note="ppid=1，父 Agent Host 已退出，可安全自动回收",
+                    ))
                 continue
 
             if row is not None and am_sid is not None:
@@ -678,7 +792,19 @@ def inspect_runtime(
                 archived = row.get("archived") is True
                 protected, prot_reason = _is_protected_am_session(row, am_sid, caller_am_ids)
 
-                if archived or running is False or status in DEAD_STATUSES:
+                if ver_status == "unknown":
+                    items.append(RuntimeItem(
+                        kind="mcp_stdio",
+                        pid=rec.pid, ppid=rec.ppid, starttime_ticks=rec.starttime_ticks,
+                        age_s=age_s, version_status=ver_status, script_label=script_label,
+                        category="unknown_version_mcp", action="skip_report",
+                        session_name=sname, session_source="agent_manager",
+                        session_id=am_sid, group=group, status=status,
+                        protected=protected, skip_reason="version_unknown",
+                        pane_id=tmux_info["pane_id"] if tmux_info else None,
+                        note="无法可靠判定运行版本（版本历史/时间缺失），保守跳过自动轮换，请人工核实",
+                    ))
+                elif archived or running is False or status in DEAD_STATUSES:
                     items.append(RuntimeItem(
                         kind="mcp_stdio",
                         pid=rec.pid, ppid=rec.ppid, starttime_ticks=rec.starttime_ticks,
@@ -753,6 +879,18 @@ def inspect_runtime(
                         skip_reason="not_managed_by_am",
                         note="非 AM 托管的旧版 MCP 会话，需手动重启该 CLI",
                     ))
+                elif ver_status == "unknown":
+                    items.append(RuntimeItem(
+                        kind="mcp_stdio",
+                        pid=rec.pid, ppid=rec.ppid, starttime_ticks=rec.starttime_ticks,
+                        age_s=age_s, version_status=ver_status, script_label=script_label,
+                        category="unknown_version_mcp", action="skip_report",
+                        session_name=sname, session_source=src,
+                        window_name=tmux_info["window_name"] if tmux_info else None,
+                        pane_id=tmux_info["pane_id"] if tmux_info else None,
+                        skip_reason="version_unknown",
+                        note="无法可靠判定运行版本（版本历史/时间缺失），保守不自动处理，请人工核实",
+                    ))
                 else:
                     items.append(RuntimeItem(
                         kind="mcp_stdio",
@@ -774,46 +912,111 @@ def inspect_runtime(
                 if child.pid in client_to_tmux:
                     attached_sock, attached_info = client_to_tmux[child.pid]
                     break
-            tmux_sname = attached_info["session_name"] if attached_info else "(未挂接 tmux 会话)"
-            tmux_wname = attached_info["window_name"] if attached_info else None
-            tmux_pane = attached_info["pane_id"] if attached_info else None
-            sock_str = str(attached_sock) if attached_sock else None
             is_caller_tmux = (
-                sock_str is not None
-                and attached_info is not None
-                and (sock_str, attached_info["session_name"]) in caller_tmux_sessions
+                attached_info is not None
+                and attached_sock is not None
+                and (str(attached_sock), attached_info["session_name"]) in caller_tmux_sessions
             )
+            # pty-wrap can also be the pane process of an Agent Manager tmux session.
+            am_pty_sid: str | None = None
+            am_pty_info: dict[str, str] | None = None
+            am_pty_sock: Path | None = None
+            chain = _ancestry(rec.pid, procs)
+            for idx in range(len(chain) - 1):
+                if chain[idx + 1].comm.startswith("tmux: server"):
+                    am_pty_sock = server_sockets.get(chain[idx + 1].pid)
+                    if am_pty_sock is not None:
+                        pane = backend.tmux_panes(am_pty_sock).get(chain[idx].pid)
+                        if pane and pane["session_name"].startswith("am_"):
+                            am_pty_sid = pane["session_name"][3:]
+                            am_pty_info = pane
+                    break
+            am_pty_row = am_sessions.get(am_pty_sid) if am_pty_sid else None
+            pty_session_id: str | None = None
+            pty_group: str | None = None
+            pty_status: str | None = None
+            if attached_info is not None:
+                tmux_sname = attached_info["session_name"]
+                tmux_wname = attached_info["window_name"]
+                tmux_pane = attached_info["pane_id"]
+                sock_str = str(attached_sock) if attached_sock else None
+                session_source = "tmux"
+                pty_protected = is_caller_tmux
+                pty_prot_reason = "caller_session" if is_caller_tmux else None
+            elif am_pty_row is not None and am_pty_sid is not None and am_pty_info is not None:
+                tmux_sname = str(am_pty_row.get("name") or am_pty_sid[:8])
+                tmux_wname = am_pty_info["window_name"]
+                tmux_pane = am_pty_info["pane_id"]
+                sock_str = str(am_pty_sock) if am_pty_sock else None
+                session_source = "agent_manager"
+                pty_session_id = am_pty_sid
+                pty_group = am_pty_row.get("group")
+                pty_status = str(am_pty_row.get("status") or "unknown")
+                am_protected, am_prot_reason = _is_protected_am_session(am_pty_row, am_pty_sid, caller_am_ids)
+                pty_protected = am_protected or is_caller_tmux
+                pty_prot_reason = am_prot_reason if am_protected else ("caller_session" if is_caller_tmux else None)
+            else:
+                tmux_sname = "(未挂接 tmux 会话)"
+                tmux_wname = None
+                tmux_pane = None
+                sock_str = None
+                session_source = "none"
+                pty_protected = is_caller_tmux
+                pty_prot_reason = "caller_session" if is_caller_tmux else None
 
-            if rec.ppid == 1 and not ssh_bound:
+            if ver_status == "unknown":
+                items.append(RuntimeItem(
+                    kind="pty_wrap",
+                    pid=rec.pid, ppid=rec.ppid, starttime_ticks=rec.starttime_ticks,
+                    age_s=age_s, version_status=ver_status, script_label=script_label,
+                    category="unknown_version_pty_wrap",
+                    action="manual_session_action" if ssh_bound else "skip_report",
+                    session_name=tmux_sname, session_source=session_source,
+                    session_id=pty_session_id, group=pty_group, status=pty_status,
+                    window_name=tmux_wname, pane_id=tmux_pane, tmux_socket=sock_str,
+                    ssh_bound=ssh_bound, protected=pty_protected,
+                    skip_reason="version_unknown",
+                    note="无法可靠判定运行版本（版本历史/时间缺失），保守不自动处理，请人工核实",
+                ))
+            elif rec.ppid == 1 and not ssh_bound:
                 child_pairs = [(c.pid, c.starttime_ticks) for c in desc]
                 items.append(RuntimeItem(
                     kind="pty_wrap",
                     pid=rec.pid, ppid=rec.ppid, starttime_ticks=rec.starttime_ticks,
                     age_s=age_s, version_status=ver_status, script_label=script_label,
                     category="orphan_pty_wrap", action="auto_reap",
-                    session_name=tmux_sname, session_source="tmux" if attached_info else "none",
+                    session_name=tmux_sname, session_source=session_source,
+                    session_id=pty_session_id, group=pty_group, status=pty_status,
                     window_name=tmux_wname, pane_id=tmux_pane, tmux_socket=sock_str,
                     ssh_bound=False, child_pids=child_pairs,
                     note="SSH 已断开的 ppid=1 孤儿包装器，可安全自动回收整棵子进程树",
                 ))
             elif ver_status == "outdated":
-                items.append(RuntimeItem(
-                    kind="pty_wrap",
-                    pid=rec.pid, ppid=rec.ppid, starttime_ticks=rec.starttime_ticks,
-                    age_s=age_s, version_status=ver_status, script_label=script_label,
-                    category="outdated_ssh_pty_wrap", action="manual_session_action",
-                    session_name=tmux_sname, session_source="tmux" if attached_info else "none",
-                    window_name=tmux_wname, pane_id=tmux_pane, tmux_socket=sock_str,
-                    ssh_bound=ssh_bound, protected=is_caller_tmux,
-                    skip_reason="active_ssh_session",
-                    note=(
+                skip_reason = (
+                    pty_prot_reason if pty_protected and pty_prot_reason
+                    else ("active_ssh_session" if ssh_bound else "outdated_pty_wrap")
+                )
+                if ssh_bound:
+                    note = (
                         "绑定活跃 SSH 连接（直接杀会断开 SSH）。"
                         + (
                             f"若该外层会话不再使用，可用 --drop-tmux-session {tmux_sname} 关闭，或重连该 SSH 终端自动切新版。"
                             if attached_info and not is_caller_tmux
                             else "属于当前活跃终端链路，重连该 SSH 窗口即可切到新版。"
                         )
-                    ),
+                    )
+                else:
+                    note = "旧版 clipbridge-pty-wrap，不自动杀死（避免中断该会话终端）；请由用户重启该会话或等待重连切新版。"
+                items.append(RuntimeItem(
+                    kind="pty_wrap",
+                    pid=rec.pid, ppid=rec.ppid, starttime_ticks=rec.starttime_ticks,
+                    age_s=age_s, version_status=ver_status, script_label=script_label,
+                    category="outdated_ssh_pty_wrap", action="manual_session_action",
+                    session_name=tmux_sname, session_source=session_source,
+                    session_id=pty_session_id, group=pty_group, status=pty_status,
+                    window_name=tmux_wname, pane_id=tmux_pane, tmux_socket=sock_str,
+                    ssh_bound=ssh_bound, protected=pty_protected,
+                    skip_reason=skip_reason, note=note,
                 ))
             else:
                 items.append(RuntimeItem(
@@ -821,9 +1024,10 @@ def inspect_runtime(
                     pid=rec.pid, ppid=rec.ppid, starttime_ticks=rec.starttime_ticks,
                     age_s=age_s, version_status=ver_status, script_label=script_label,
                     category="current_healthy", action="keep",
-                    session_name=tmux_sname, session_source="tmux" if attached_info else "none",
+                    session_name=tmux_sname, session_source=session_source,
+                    session_id=pty_session_id, group=pty_group, status=pty_status,
                     window_name=tmux_wname, pane_id=tmux_pane, tmux_socket=sock_str,
-                    ssh_bound=ssh_bound, protected=is_caller_tmux,
+                    ssh_bound=ssh_bound, protected=pty_protected,
                     note="已运行当前版本",
                 ))
 
@@ -1160,6 +1364,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     st = sub.add_parser("status", help="Read-only human-readable session status scan")
     st.add_argument("--all", action="store_true", help="Include healthy current-version sessions")
+    st.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                    help="Emit JSON output (accepted before or after subcommand)")
 
     cl = sub.add_parser("clean", help="Safely reap orphans and optionally rotate outdated sessions")
     cl.add_argument("--dry-run", action="store_true", help="Show planned actions without sending signals or calling AM")
@@ -1167,6 +1373,8 @@ def build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--revive-session", help="Explicitly kill+revive one named AM session")
     cl.add_argument("--allow-working", action="store_true", help="Allow --revive-session even if status is working")
     cl.add_argument("--drop-tmux-session", help="Explicitly close one named outer tmux session (for unwanted SSH-bound old pty-wrap)")
+    cl.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                    help="Emit JSON output (accepted before or after subcommand)")
     return p
 
 

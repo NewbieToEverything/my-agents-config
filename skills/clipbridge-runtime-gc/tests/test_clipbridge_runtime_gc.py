@@ -1,14 +1,24 @@
 """Offline unit tests for clipbridge_runtime_gc.py using fake /proc, tmux & AM."""
+import contextlib
 import importlib.util
+import io
+import json
 import os
 from pathlib import Path
+import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "clipbridge_runtime_gc.py"
+_THIS_DIR = Path(__file__).resolve().parent
+_SCRIPT_CANDIDATES = (
+    _THIS_DIR.parent / "tools" / "clipbridge_runtime_gc.py",
+    _THIS_DIR.parent / "scripts" / "clipbridge_runtime_gc.py",
+)
+SCRIPT = next((p for p in _SCRIPT_CANDIDATES if p.is_file()), _SCRIPT_CANDIDATES[0])
 spec = importlib.util.spec_from_file_location("clipbridge_runtime_gc", SCRIPT)
 gc = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
@@ -76,6 +86,237 @@ class RuntimeGcTests(unittest.TestCase):
             pid=pid, ppid=ppid, pgrp=pid, session=pid, tty_nr=0,
             state="S", comm=comm, starttime_ticks=start, argv=tuple(argv),
         )
+
+    def make_release_layout(self, old_deploy=8000.0, cur_deploy=9000.0):
+        base = self.root / "lib" / "clipbridge"
+        versions = base / "versions"
+        old = versions / "old_release"
+        cur = versions / "cur_release"
+        for rel in (old, cur):
+            (rel / "clipbridge_server").mkdir(parents=True)
+            (rel / "clipbridge_server" / "mcp_stdio.py").write_text("# mcp\n")
+            (rel / "clipbridge_server" / "pty_wrapper.py").write_text("# pty\n")
+            (rel / "clipbridge-pty-wrap").write_text("#!/usr/bin/python3\n")
+        current = base / "current"
+        current.symlink_to(cur)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        pty_link = bin_dir / "clipbridge-pty-wrap"
+        pty_link.symlink_to(current / "clipbridge-pty-wrap")
+        os.utime(old, (old_deploy, old_deploy))
+        os.utime(cur, (cur_deploy, cur_deploy))
+        return {
+            "base": base, "versions": versions, "old": old, "cur": cur,
+            "current": current, "pty_link": pty_link,
+            "mcp_current": str(current / "clipbridge_server" / "mcp_stdio.py"),
+            "old_direct_mcp": str(old / "clipbridge_server" / "mcp_stdio.py"),
+            "cur_direct_mcp": str(cur / "clipbridge_server" / "mcp_stdio.py"),
+            "old_deploy": old_deploy, "cur_deploy": cur_deploy,
+        }
+
+    def test_symlink_launch_version_uses_process_start_time(self):
+        layout = self.make_release_layout(old_deploy=8000.0, cur_deploy=9000.0)
+        cur = layout["cur"]
+        link_mcp = layout["mcp_current"]
+        pty_link = str(layout["pty_link"])
+
+        # Old process launched through mutable `current` / `~/.local/bin` symlinks
+        for path in (link_mcp, pty_link):
+            status, label = gc.evaluate_version(path, cur, proc_start_epoch=8500.0)
+            self.assertEqual(status, "outdated", label)
+            self.assertEqual(label, gc.redact_home(path))
+        # Process launched after the current release was deployed stays current
+        for path in (link_mcp, pty_link):
+            status, _ = gc.evaluate_version(path, cur, proc_start_epoch=9100.0)
+            self.assertEqual(status, "current")
+        # Direct version directory paths do not depend on symlinks/timestamps
+        self.assertEqual(
+            gc.evaluate_version(layout["old_direct_mcp"], cur, proc_start_epoch=9100.0)[0],
+            "outdated",
+        )
+        self.assertEqual(
+            gc.evaluate_version(layout["cur_direct_mcp"], cur, proc_start_epoch=7000.0)[0],
+            "current",
+        )
+        # Missing process start time -> fail-closed unknown
+        self.assertEqual(gc.evaluate_version(link_mcp, cur, proc_start_epoch=None)[0], "unknown")
+        # History boundary: old release dir pruned before process start -> unknown, not current
+        shutil.rmtree(layout["old"])
+        self.assertEqual(
+            gc.evaluate_version(link_mcp, cur, proc_start_epoch=8500.0)[0],
+            "unknown",
+        )
+        # Missing current release timestamp -> fail-closed unknown
+        os.utime(cur, (0, 0))
+        self.assertEqual(
+            gc.evaluate_version(link_mcp, cur, proc_start_epoch=9100.0)[0],
+            "unknown",
+        )
+
+    def test_symlink_classification_and_unknown_fail_closed(self):
+        # now=100000, uptime=1000s, clk_tck=100 => start_epoch = 99000 + ticks/100
+        layout = self.make_release_layout(old_deploy=99300.0, cur_deploy=99700.0)
+        link_mcp = layout["mcp_current"]
+        pty_link = str(layout["pty_link"])
+        cur = layout["cur"]
+
+        procs = {
+            10: self.proc(10, 1, "tmux: server"),
+            20: self.proc(20, 1, "tmux: server"),
+            # Old idle MCP started between old and current release deployment
+            100: self.proc(100, 10, "opencode"),
+            101: self.proc(101, 100, "python3", start=40000, argv=("python3", link_mcp)),
+            # Current MCP started after current release deployment
+            200: self.proc(200, 10, "opencode"),
+            201: self.proc(201, 200, "python3", start=80000, argv=("python3", link_mcp)),
+            # Unknown-version idle MCP started before any remaining release dir
+            300: self.proc(300, 10, "opencode"),
+            301: self.proc(301, 300, "python3", start=10000, argv=("python3", link_mcp)),
+            # Unknown-version ppid=1 pty_wrap must not be auto-reaped
+            600: self.proc(600, 1, "python3", start=10000, argv=("python3", pty_link)),
+            # Old ssh-bound pty_wrap via ~/.local/bin symlink
+            700: self.proc(700, 1, "sshd-session"),
+            701: self.proc(701, 700, "bash"),
+            702: self.proc(702, 701, "python3", start=40000, argv=("python3", pty_link)),
+            703: self.proc(703, 702, "tmux: client"),
+            # Old pty_wrap serving a protected AM session pane
+            450: self.proc(450, 10, "python3", start=40000, argv=("python3", pty_link)),
+        }
+        am_sock = Path("/tmp/tmux-1000/agentmgr")
+        outer_sock = Path("/tmp/tmux-1000/default")
+        backend = FakeBackend(
+            sessions={
+                "sid_old": {"id": "sid_old", "name": "worker-old", "group": "clipbridge", "status": "idle", "running": True, "archived": False},
+                "sid_cur": {"id": "sid_cur", "name": "worker-cur", "group": "clipbridge", "status": "idle", "running": True, "archived": False},
+                "sid_unk": {"id": "sid_unk", "name": "worker-unknown", "group": "clipbridge", "status": "idle", "running": True, "archived": False},
+                "sid_main": {"id": "sid_main", "name": "main-initiator", "group": "clipbridge", "status": "idle", "running": True, "archived": False},
+            },
+            panes={
+                str(am_sock): {
+                    100: {"session_name": "am_sid_old", "window_name": "main", "pane_id": "%1"},
+                    200: {"session_name": "am_sid_cur", "window_name": "main", "pane_id": "%2"},
+                    300: {"session_name": "am_sid_unk", "window_name": "main", "pane_id": "%3"},
+                    450: {"session_name": "am_sid_main", "window_name": "main", "pane_id": "%4"},
+                },
+            },
+            clients={
+                str(outer_sock): {
+                    703: {"session_name": "yujun", "window_name": "agent-manager", "pane_id": "%9", "flags": "attached"},
+                },
+            },
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            report = gc.inspect_runtime(
+                backend,
+                current_root=cur,
+                procs=procs,
+                server_sockets={10: am_sock, 20: outer_sock},
+                uptime_s=1000.0,
+                clk_tck=100,
+                now_epoch=100000.0,
+            )
+        by_pid = {item.pid: item for item in report["items"]}
+        self.assertEqual(by_pid[101].version_status, "outdated")
+        self.assertEqual(by_pid[101].category, "outdated_idle_mcp")
+        self.assertEqual(by_pid[201].version_status, "current")
+        self.assertEqual(by_pid[201].category, "current_healthy")
+        self.assertEqual(by_pid[301].version_status, "unknown")
+        self.assertEqual(by_pid[301].category, "unknown_version_mcp")
+        self.assertEqual(by_pid[301].action, "skip_report")
+        self.assertEqual(by_pid[301].skip_reason, "version_unknown")
+        self.assertEqual(by_pid[702].version_status, "outdated")
+        self.assertEqual(by_pid[702].category, "outdated_ssh_pty_wrap")
+        self.assertTrue(by_pid[702].ssh_bound)
+        self.assertEqual(by_pid[702].session_name, "yujun")
+        self.assertEqual(by_pid[702].window_name, "agent-manager")
+        self.assertEqual(by_pid[702].action, "manual_session_action")
+        self.assertEqual(by_pid[600].version_status, "unknown")
+        self.assertEqual(by_pid[600].category, "unknown_version_pty_wrap")
+        self.assertEqual(by_pid[600].action, "skip_report")
+        self.assertEqual(by_pid[600].skip_reason, "version_unknown")
+        self.assertEqual(by_pid[450].version_status, "outdated")
+        self.assertEqual(by_pid[450].category, "outdated_ssh_pty_wrap")
+        self.assertEqual(by_pid[450].session_name, "main-initiator")
+        self.assertEqual(by_pid[450].session_source, "agent_manager")
+        self.assertEqual(by_pid[450].group, "clipbridge")
+        self.assertEqual(by_pid[450].status, "idle")
+        self.assertTrue(by_pid[450].protected)
+        self.assertEqual(by_pid[450].skip_reason, "protected_main")
+        self.assertEqual(by_pid[450].action, "manual_session_action")
+
+        # Dry-run: zero signals/AM/tmux, unknown items never scheduled
+        with patch.object(gc, "_terminate_verified") as term:
+            dry = gc.execute_clean(backend, report, dry_run=True, revive_idle_mcp=True)
+        term.assert_not_called()
+        self.assertEqual(backend.calls, [])
+        self.assertEqual(dry["reaped"], [])
+        self.assertEqual([row["session_name"] for row in dry["revived"]], ["worker-old"])
+
+        # Real run touches only the outdated idle session; unknown items stay untouched
+        with patch.object(gc, "_terminate_verified") as term:
+            out = gc.execute_clean(backend, report, dry_run=False, revive_idle_mcp=True)
+        term.assert_not_called()
+        self.assertEqual(backend.calls, [("kill", "sid_old"), ("revive", "sid_old")])
+        self.assertEqual(out["reaped"], [])
+        skipped = {row["session_name"] for row in out["skipped_attention"]}
+        self.assertIn("worker-unknown", skipped)
+        self.assertIn("main-initiator", skipped)
+
+    def test_cli_json_flag_position_equivalent(self):
+        item = gc.RuntimeItem(
+            kind="mcp_stdio", pid=4321, ppid=1, starttime_ticks=1, age_s=10,
+            version_status="current", script_label="~/clipbridge/mcp_stdio.py",
+            category="current_healthy", action="keep",
+            session_name="worker-sample", session_source="agent_manager",
+        )
+        report = {
+            "current_root": "~/.local/lib/clipbridge/versions/cur",
+            "manager_awake": True,
+            "counts": {"current_healthy": 1},
+            "items": [item],
+        }
+
+        def run_main(argv):
+            stdout = io.StringIO()
+            with patch.object(gc, "resolve_current_root", return_value=Path("/tmp/current")), \
+                    patch.object(gc, "inspect_runtime", return_value=report), \
+                    contextlib.redirect_stdout(stdout):
+                rc = gc.main(argv)
+            return rc, stdout.getvalue()
+
+        rc1, out1 = run_main(["status", "--json"])
+        rc2, out2 = run_main(["--json", "status"])
+        self.assertEqual((rc1, rc2), (0, 0))
+        self.assertEqual(json.loads(out1), json.loads(out2))
+        self.assertIsInstance(json.loads(out1)["items"], list)
+
+        rc3, out3 = run_main(["status", "--json", "--all"])
+        rc4, out4 = run_main(["--json", "status", "--all"])
+        self.assertEqual((rc3, rc4), (0, 0))
+        self.assertEqual(json.loads(out3), json.loads(out4))
+        self.assertEqual(json.loads(out3)["items"][0]["session_name"], "worker-sample")
+
+        rc5, out5 = run_main(["clean", "--dry-run", "--revive-idle-mcp", "--json"])
+        rc6, out6 = run_main(["--json", "clean", "--dry-run", "--revive-idle-mcp"])
+        rc7, out7 = run_main(["clean", "--json", "--dry-run", "--revive-idle-mcp"])
+        self.assertEqual((rc5, rc6, rc7), (0, 0, 0))
+        self.assertEqual(json.loads(out5), json.loads(out6))
+        self.assertEqual(json.loads(out5), json.loads(out7))
+        self.assertTrue(json.loads(out5)["outcome"]["dry_run"])
+
+        parser = gc.build_parser()
+        for argv in (
+            ["status", "--json"],
+            ["--json", "status"],
+            ["status", "--all", "--json"],
+            ["--json", "status", "--all"],
+            ["clean", "--dry-run", "--revive-idle-mcp", "--json"],
+            ["--json", "clean", "--dry-run", "--revive-idle-mcp"],
+            ["clean", "--revive-idle-mcp", "--json"],
+            ["--json", "clean", "--revive-idle-mcp"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(parser.parse_args(argv).json)
 
     def test_classify_and_translate_sessions(self):
         # Tmux servers
@@ -217,6 +458,65 @@ class RuntimeGcTests(unittest.TestCase):
         self.assertFalse(out["revived"][0]["ok"])
         self.assertIn("refused_self_or_caller", out["revived"][0]["error"])
         self.assertEqual(backend.calls, [])
+
+    def test_am_cli_contract_and_failure_paths(self):
+        # Real CLI contract: snapshot --json returns sessions as a list with
+        # manager_awake/version/groups/terminals; kill/revive take <session-id>
+        # before --json, and the optional --instance precedes the subcommand.
+        calls = []
+
+        def fake_run(argv, timeout=5.0):
+            calls.append(list(argv))
+            if argv[1:] == ["snapshot", "--json"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({
+                    "manager_awake": True,
+                    "version": 1,
+                    "groups": [],
+                    "terminals": [],
+                    "sessions": [{
+                        "id": "sid_real_shape", "name": "worker-real", "tool": "opencode",
+                        "group": "clipbridge", "status": "idle", "running": True,
+                        "archived": False,
+                    }],
+                }), stderr="")
+            if argv[1:3] in (["kill", "sid_real_shape"], ["revive", "sid_real_shape"]):
+                return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="fail")
+
+        backend = gc.Backend()
+        with patch.object(gc, "_run_cmd", side_effect=fake_run):
+            snap = backend.am_snapshot()
+            self.assertTrue(snap["manager_awake"])
+            self.assertEqual(snap["sessions"]["sid_real_shape"]["name"], "worker-real")
+            self.assertEqual(backend.am_kill("sid_real_shape"), (True, "ok"))
+            self.assertEqual(backend.am_revive("sid_real_shape"), (True, "ok"))
+        self.assertEqual(calls, [
+            ["agent-manager", "snapshot", "--json"],
+            ["agent-manager", "kill", "sid_real_shape", "--json"],
+            ["agent-manager", "revive", "sid_real_shape", "--json"],
+        ])
+
+        # Failure paths fail closed: non-zero exit, malformed JSON, exec error.
+        failing = subprocess.CompletedProcess(["agent-manager"], 3, stdout="{}", stderr="boom")
+        with patch.object(gc, "_run_cmd", return_value=failing):
+            self.assertEqual(backend.am_kill("sid_x"), (False, "kill_exit_3"))
+            self.assertEqual(backend.am_revive("sid_x"), (False, "revive_exit_3"))
+        bad_json = subprocess.CompletedProcess(["agent-manager"], 0, stdout="{not-json", stderr="")
+        with patch.object(gc, "_run_cmd", return_value=bad_json):
+            self.assertEqual(backend.am_snapshot(), {"manager_awake": False, "sessions": {}})
+        with patch.object(gc, "_run_cmd", side_effect=OSError("missing")):
+            self.assertEqual(backend.am_snapshot(), {"manager_awake": False, "sessions": {}})
+            self.assertEqual(backend.am_kill("sid_x"), (False, "kill_exec_error:OSError"))
+            self.assertEqual(backend.am_revive("sid_x"), (False, "revive_exec_error:OSError"))
+
+        inst_calls = []
+        with patch.object(gc, "_run_cmd", side_effect=lambda argv, timeout=5.0: (
+                inst_calls.append(list(argv)) or failing)):
+            gc.Backend(instance_id="inst-a").am_revive("sid_x")
+        self.assertEqual(
+            inst_calls,
+            [["agent-manager", "--instance", "inst-a", "revive", "sid_x", "--json"]],
+        )
 
 
 if __name__ == "__main__":
