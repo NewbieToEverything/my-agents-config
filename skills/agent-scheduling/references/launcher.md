@@ -5,6 +5,7 @@
 ## 1. 即时预建账
 
 - 预检：`sched project check --project <P>` 只读核对配置/路径/Hook。
+- **严格只读与零任务闭环**：用户明确要求严格只读并禁止建计划/写状态时，不得强行 `sched plan init`。确需独立计划且建账已获允许时，优先让 ROOT 提交一个只读任务纳入标准验收与关单闭环，避免长期悬空；若 `tasks=[]` 且 ROOT 无法自行关单，launcher 必须在交付结果的同一轮同步执行 `sched plan close`，并归档、停机临时 ROOT，不得遗留孤儿 `ACTIVE` 计划。
 - 新建/替换计划 ROOT 优先 `sched plan init --spawn-root` / `sched plan spawn-root`，禁手工 `create_session` 建计划外孤儿 ROOT；纳管既有会话取精确 `ROOT_SID` 即**不等启动/Trust** 执行：
 
 ```text
@@ -27,7 +28,7 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 - ROOT working 循环偏航且排队消息未消费，主控即 mid-turn steer；不可用先中断当前回合再投递。
 - **`PLAN_ROOT_PREP_TIMEOUT` 止损**：`read_session` 核对；若 ROOT 仍读文档未写 `BODY.md`，即 mid-turn `steer` 叫停，本回合写出最小 `BODY.md` 并 `sched task submit`，或 `sched plan request-input`；`steer` 不可用先中断再投递。
 - **`PLAN_CLOSEOUT_PENDING` 处置**：收到该告警先核查是否属合法外部等待，属实则通知对应 ROOT 执行 `sched plan wait-external --reason "<具体原因>"` 登记；否则督促 ROOT 立即收尾关单，不越权代关单。
-- **`PLAN_ROOT_STAGNANT` 核查口径**：该告警只告警不停机，且底座已豁免调度器托管在途/等待态（`SPAWNING`、`READY_CHECK`、`SENDING`、`WAIT_QUOTA` 等；全终态待关单另归 `PLAN_CLOSEOUT_PENDING`）。收到即代表计划大概率卡在需人工/ROOT 介入的非终态节点（待验收、阻塞、待信任、配额停机或无任务空等），应定向核查并唤醒或介入，禁被动空等。
+- **`PLAN_ROOT_STAGNANT` 核查口径**：该告警只告警不停机，且底座已豁免调度器托管在途/等待态（`SPAWNING`、`READY_CHECK`、`SENDING`、`WAIT_QUOTA` 等；全终态待关单另归 `PLAN_CLOSEOUT_PENDING`）。按载荷定向核查：若 `stagnant_reason="zero_task_root_idle"`，核对 ROOT 最终输出并决定派单或立即关单；若有 `intervention_tasks`、`intervention_task_count` 或 `intervention_task_summary`，排查载荷指向的任务并唤醒或介入。准确区分 `AWAITING_ACCEPTANCE`、`BLOCKED`、`TRUST_REQUIRED`、`QUOTA_STOPPED`，禁被动空等。
 - **低配额预警与额度池分流接力**：收到 `ROOT_QUOTA_LOW` 通知或活跃 ROOT 交接申请时，优先核查是否存在其他健康可用的配额池/profile；确认需接力时，经 `sched plan spawn-root` 或 `sched plan set-root --reason ...` 切至健康额度池 profile 接管既有计划（复用原账本与证据目录，严禁重置已验收任务状态），待新 ROOT 确认接手后再归档停机旧 ROOT；若旧 ROOT 仅剩瞬时收口或无替代池，禁频繁插话催促以免耗尽其最后额度。
 
 ## 2. 启动期 Trust 核查
