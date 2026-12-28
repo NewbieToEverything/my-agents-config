@@ -4,7 +4,7 @@
 
 ## 1. 计划与 Context
 
-- 沿用主控预建计划（不重复 `plan init`）；账本唯一权威 `~/.local/state/agent-scheduler/plans/PROJECT/PLAN.json`，`STATUS.md`/`rules/CURRENT_PHASE.md` 只读，禁改/另建账本。
+- 沿用主控预建计划（不重复 `plan init`）；账本唯一权威 `~/.local/state/agent-scheduler/plans/<project>/<plan_id>.json`，`STATUS.md`/`rules/CURRENT_PHASE.md` 只读，禁改/另建账本。
 - ROOT 记范围/非目标/约束/决定/事实/阻塞/证据；单条 `facts` 精简约 300 字以内，长细节落盘仅留路径/SHA 指针；长计划每推进约 5 个任务用 `sched plan update-context` 清理归档已过时局部事实，防活跃 Context 膨胀。`Context > 2 KiB` 裁至 `STATUS.md`，正文+Context ≤ 8,000 B，冻结指针 ≤ 64 KiB（Worker 先读），超限拒收。
 - `sched plan show` 示 `Context 字节占用：<bytes>`（软上限 2 KiB）；`sched plan update-context --plan <P> --facts "f1" ...`（仅 ROOT；六字段可重复禁 JSON 数组，未传留、传入换）。
 - `sched status --json` 只读；`sched tick`（timer 每 5s），禁并行 observer/重复投递（禁轮询见 `SKILL.md`）。
@@ -32,9 +32,9 @@
 - 依赖输入校验用 `sched task submit`/`reopen` 的 `--input-artifact`（必要时 `--expect-sha256`）由调度器实时计算注入，勿在合同正文转抄长哈希；需向证据子目录落盘时（尤指只读沙箱 Worker）显式声明 `--evidence-subdir` 预建并放行可写路径；越熔断重开使用 `--breaker-override-reason` 前须对照上代证据/实测输出核实合同前提，生效投影为 `CIRCUIT_OVERRIDDEN`。
 - **测试固化规划**：新任务须声明 `test_policy`：`unit`/`e2e`/`both` 覆盖新增功能、未覆盖回归 Bug、新写/实机/跨端/E2E 验证，规划单阶段固化任务并指定策略；`existing` 限重构/日志/文案/小配置微调且既有测试全覆盖、无新验证脚本；`exempt` 限只读探针（`*-PROBE`）或文档/规则修订；`existing`/`exempt` 必填 `test_reason`。CLI：`--test-policy`、可重复 `--test-file`、`--test-reason`。
 - `sched task accept --plan P --task T --summary '结论' --evidence PATH`；`sched task reopen --plan P --task T [--body-file TASK.md]`：验收或重入队。底座门禁校验证据/worktree/`write_scope`；`accept` 明确区分 `execution_ok` 与 `evidence_ok`，两者均为 `true` 才计入干净 PASS，并按方式 2 归档证据至 `state_dir/artifacts/<P>/<PLAN>/evidence/` 记 SHA-256，原始产物不入 Git。
-- **验收测试固化门禁**：验收/关单前核对：证据含临时验证/实机脚本（`/tmp`）或新增行为未入库/未登记 `test_files`，或借 `existing`/`exempt` 绕过固化，即不通过；`existing` 须跑通既有回归并核对 `test_reason`。
+- **验收测试固化门禁**：验收/关单前核对：证据含临时验证/实机脚本（`/tmp`）或新增行为未入库/未登记 `test_files`，或借 `existing`/`exempt` 绕过固化，即不通过；`existing` 须跑通既有回归并核对 `test_reason`。`task accept`（尤其是返工/修复类任务）除核验测试固化门禁与证据落盘外，ROOT 必须对照问题根因核验实际代码语义 diff 及端到端真实路径测试，严禁放行仅改变写法顺序、放宽断言或浅层 mock 绕过的假修复。
 - `sched task list --plan P`；`sched task cancel --plan P --task T`：先撤资格/安全中断；取代旧任务时优先执行 `sched task supersede --reason ...`，所有取消/取代操作（`cancel`/`supersede`）必须提供非空 `--reason` 并保留已有证据索引；因配额中断取消/取代时必须带 `--cancel-kind WAIT_QUOTA`（用于熔断豁免判定）；变更按下条判据。
-- **变更必填 `--reason` 与返工复用**：`sched task reopen/cancel/block` 必传非空 `--reason`；同写范围/验收口径增量返工优先 `sched task reopen --reason "..." --reuse-worktree`（继承原 worktree/分支及上代失败摘要）；仅 Tier 变化（T1↔T2）、写范围/基线变化、需独立并行或 worktree 污染才新建任务 ID。
+- **变更必填 `--reason` 与返工复用**：`sched task reopen/cancel/block` 必传非空 `--reason`；同写范围/验收口径增量返工优先 `sched task reopen --reason "..." --reuse-worktree`（继承原 worktree/分支及上代失败摘要）；仅 Tier 变化（T1↔T2）、写范围/基线变化、需独立并行或 worktree 污染才新建任务 ID。`reopen --body-file` 必须重新生成一份完整干净的新一代任务合同，严禁使用 `cat >>` 等追加方式在旧合同末尾叠加补丁，防止过期代次或冲突条款残留。
 - **Tier-2 前置离线预检门禁**：派 Tier-2 涉真机/环境 E2E 前，ROOT 须核验对应 Tier-1 的 `offline_preflight` 证据并在 Tier-2 合同引用证据 SHA；禁带明显语法/接线错误进真机轮次。
 - **失败包批处理与返工止损**：Tier-2 失败后 ROOT 汇总结构化失败包按根因分层，同验收边界问题合并为批量 Tier-1 任务，禁“一行报错单开新任务”与 T1↔T2 单点乒乓。同一目标连续返工触发硬熔断 `REWORK_CIRCUIT_OPEN` 时，按既有离线门禁/诊断证据流程申请单次解锁；仅通过 `--breaker-override-reason` 与 `--breaker-evidence`（指向已存在的非空证据文件）申请，并留审计。熔断时将 `CIRCUIT_OPEN` 投影到 `STATUS.md` 与 `brief_digest`；若该轮仍未干净通过，下一轮立即再次熔断。`sched task submit` 或 `reopen` 回显 `rework_warning`（`reason=PLAN_REWORK_CHURN`、`action=alert_only_not_stopped`）或收到同类巡检告警时，视为软预警而非硬熔断，但须立即停止盲目 `reopen` 及连续新建同前缀/版本后缀探针来掩盖重试，暂停派发并转向离线诊断或修复公共入口。只有在根因与修复路径明确后，才恢复必要派发。
 - 证据目录仅存放本次报告、日志与验收产物；可复用脚本迁入目标仓受控工具目录，且不得包含密钥或私有配置，禁止滞留私有证据目录形成资产孤岛。

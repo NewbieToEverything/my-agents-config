@@ -13,7 +13,7 @@ ROOT 终报/归档/回收 worktree 时读。
 ## 2. 归档打包与生命周期
 
 - `sched pack --project P --plan PLAN --input <PATH>...`：Markdown 分卷（200 KiB 自动分卷/脱敏命中阻断/`SHA256SUMS`）；默认落 `state_dir/artifacts/<P>/<PLAN>/closeout/`。
-- `sched plan pin --plan P [--reason TEXT]`/`unpin --plan P` 豁免 GC；`sched gc --dry-run`（只读）/`--apply` 清超期 `CLOSED` 重型产物（默认 30 天：`frozen`/`bodies`/`evidence`），留 `plan.json`/`closeout/`；pin/unpin/`--apply` 仅 ROOT/独立操作员。
+- `sched plan pin --plan P [--reason TEXT]`/`unpin --plan P` 豁免 GC；`sched gc --dry-run`（只读）/`--apply` 清超期 `CLOSED` 重型产物（默认 30 天：`frozen`/`bodies`/`evidence`），留 `<plan_id>.json`/`closeout/`；pin/unpin/`--apply` 仅 ROOT/独立操作员。
 
 ## 3. 合入与 Worktree 处置
 

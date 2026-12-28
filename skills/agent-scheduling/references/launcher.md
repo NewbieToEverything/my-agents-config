@@ -39,7 +39,7 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 
 ## 3. 首条合同
 
-发给 ROOT 的首条启动消息**严格控制在 400 字以内**，仅写 `project`/预建 `plan` ID、2 个入口指针（`sched plan show` 与 `references/root.md`）及必要模型锁定声明，严禁复述 Brief 正文或 `plan.json` 已有内容：
+发给 ROOT 的首条启动消息**严格控制在 400 字以内**，仅写 `project`/预建 `plan` ID、2 个入口指针（`sched plan show` 与 `references/root.md`）及必要模型锁定声明，严禁复述 Brief 正文或 `<plan_id>.json` 已有内容：
 
 - **Brief 版本绑定**：主控起草任务书（Brief）头部显式标注 `rule_base=<全局规则仓当前 HEAD 短SHA>`；禁硬拷贝/复述旧版审批/Trust 禁令，统一写“弹窗与审批边界按现役 `SKILL.md` 执行”，遇 `sudo`/交互式密码场景禁只写“立即 `request-input`”，须写按现役 `SKILL.md` 由执行者自建默认嵌套可见终端并负责收尾关闭，防规则冲突；
 - 执行 `sched plan show` 读取该计划派单，**不再重复 `sched plan init`**；只按该 runbook 推进、派单、弹窗、收件；
