@@ -29,6 +29,7 @@
 - **执行/编码分工**：轻量 Worker（如 `pi`）部署须调仓库固定脚本，禁 `/tmp` 手写；缺执行器先派编码 Worker 隔离 worktree 沉淀、单测后部署。
 - `sched task submit --plan PLAN --task TASK --tier 1 --mode writable --base SHA --write-scope src/ --deps <任务ID> --resource <R> --body-file TASK.md`：只读用 `--mode read-only`；须规范填写 `--deps`（同时写入任务 `deps` 与 `depends_on` 字段）、`--write-scope`、`--resource`，供确定性 `brief_digest` 关联上游产物并命中作用域 `facts`/`decisions`；余见 `--help`。
 - **写范围严格校验与跨任务返工血缘**：每个 `--write-scope` 必须单独传入一个合法相对路径，严禁逗号拼接、路径穿越（`..`）或空项；违者返回 `INVALID_WRITE_SCOPE` 且不写入账本、不拉起 Worker。跨任务返工时必须显式传入 `--rework-of <TASK_ID>` 或 `--target-key`。
+- 依赖输入校验用 `sched task submit`/`reopen` 的 `--input-artifact`（必要时 `--expect-sha256`）由调度器实时计算注入，勿在合同正文转抄长哈希；需向证据子目录落盘时（尤指只读沙箱 Worker）显式声明 `--evidence-subdir` 预建并放行可写路径；越熔断重开使用 `--breaker-override-reason` 前须对照上代证据/实测输出核实合同前提，生效投影为 `CIRCUIT_OVERRIDDEN`。
 - **测试固化规划**：新任务须声明 `test_policy`：`unit`/`e2e`/`both` 覆盖新增功能、未覆盖回归 Bug、新写/实机/跨端/E2E 验证，规划单阶段固化任务并指定策略；`existing` 限重构/日志/文案/小配置微调且既有测试全覆盖、无新验证脚本；`exempt` 限只读探针（`*-PROBE`）或文档/规则修订；`existing`/`exempt` 必填 `test_reason`。CLI：`--test-policy`、可重复 `--test-file`、`--test-reason`。
 - `sched task accept --plan P --task T --summary '结论' --evidence PATH`；`sched task reopen --plan P --task T [--body-file TASK.md]`：验收或重入队。底座门禁校验证据/worktree/`write_scope`；`accept` 明确区分 `execution_ok` 与 `evidence_ok`，两者均为 `true` 才计入干净 PASS，并按方式 2 归档证据至 `state_dir/artifacts/<P>/<PLAN>/evidence/` 记 SHA-256，原始产物不入 Git。
 - **验收测试固化门禁**：验收/关单前核对：证据含临时验证/实机脚本（`/tmp`）或新增行为未入库/未登记 `test_files`，或借 `existing`/`exempt` 绕过固化，即不通过；`existing` 须跑通既有回归并核对 `test_reason`。
