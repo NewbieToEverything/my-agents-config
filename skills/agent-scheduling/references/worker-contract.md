@@ -5,6 +5,7 @@
 - **对象/基线/入口：** <路径/对象>；基线 `<SHA/版本>`；非秘密入口 `<路径/命令>`。
 - **写范围：** `<PATH>`（同派单 `--write-scope`）；仅改此范围。
 - **可执行验收：** <验证命令> → <期望结果>；必覆测试集及边界/负例 `<...>`。
+- **验收清单：** 普通 Markdown `- [ ]` 复选清单（不用 JSON 验收矩阵）。
 - **红线：** 按合同开工，不重读调度文档；禁盲搜，缺前置即报阻塞。
 
 合同首行（inline/frozen/pointer 必带且计预算不得裁，超限 fail closed）即调度器身份：Worker/Tier/mode、直接执行本代、禁管理 sched、ROOT-only 规则仅约束 ROOT，区分写范围与正文授权证据路径/Tier-2 run-resource/verify-resource 锁内授权。仅正文明确授权可本地 commit；push/merge/部署各需授权。在受控终端沙箱下执行 Git 命令（如 `git status`/`git diff --check`/`git commit`）或写入合同授权证据目录时，若因 linked worktree 指向主仓 `.git/worktrees` 或外部证据目录触发沙箱拦截（如报非 git 仓库、`ENOENT` 或只读文件系统），应对该受限命令在沙箱外重试（如 `BypassSandbox: true`；仅限此类路径拦截，不得泛化到任意命令），严禁因此放弃提交、跳过落证或提前停机。
@@ -13,6 +14,7 @@
 - 只改写范围内文件并保留用户修改；越界由 `write_scope` 门禁兜底。
 - Worker 仅隔离 worktree 提交/自测，禁合入主仓 `main`；仅 ROOT 验收/只读冒烟通过后 fast-forward 合入 `main`。
 - 证据按合同交付；原始产物不入 Git，`task accept` 归档至 `state_dir/artifacts/<P>/<PLAN>/evidence/` 记 SHA-256。
+- **Task Close Gate 交付标准**：证据目录下有非空报告文件（排除 `frozen*`）；可写 Git 任务须工作区干净（无未提交/未跟踪改动，纯 `.gitignore` 忽略产物不拦）、相对基线至少有 1 个新提交、声明或新增/修改的测试文件已纳入提交；若收到调度器同会话原地续推纠偏消息，直接就地补齐所列缺失项后再收尾。
 - **测试固化**：新写验证（尤其实机/E2E）双轨固化：协议/边界逻辑成离线单测，实机链路参数化、去硬编码、自带清理固化至仓库专用目录（如 `tests/e2e/`/`tools/e2e/`，显式开关启用，禁留 `/tmp`），并 `--test-file` 登记；`existing` 须跑通既有回归并 `--test-reason` 说明依据。
 - 涉真机/环境 E2E 的 Tier-1 交付须含可复现 `offline_preflight` 证据：语法/AST 检查、离线单测、harness dry-run、≥1 失败路径样例。
 - 回报变更/测试/退出码/产物/阻塞/证据，未测禁报 PASS；失败/阻塞按统一字段报：`failed_gate`、`command`、`rc`、`stderr_tail`、根因归层（`harness`/`product`/`env`）、最小复现与证据路径。
