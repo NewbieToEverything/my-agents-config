@@ -28,6 +28,7 @@
 具体参数以 `sched <cmd> --help` 为准，核心入口与不变式：
 
 - **执行 Worker 必须入账派发**：经 `sched task submit` 入账，严禁 `agent-manager spawn` 建旁路；工具不受 `sched` 支持即 `request-input`。
+- **依赖拆波与同波次并发派单（开发并行、合入串行）**：开局或阶段切换时，先梳理任务依赖图（DAG）并划分执行波次；同一波次内无前置依赖的只读任务，以及无前置依赖、无共享独占资源冲突且 `write_scope` 严格互不重叠的可写任务，必须在**同一决策轮次内成批 `submit`**，严禁在无真实依赖时逐个串行等待上一任务验收后再派发下一独立任务。调度器不在派发阶段自动拦截重叠的 `write_scope`，由 ROOT 在拆单时守住同波次可写任务的写范围互斥边界；多条并发可写分支完工后，按序在各隔离分支上依次 `rebase` 最新主干基线、复跑必要验证后再 `fast-forward` 合入主干（开发期并行推进、合入期串行错峰）。
 - **执行/编码分工**：轻量 Worker（如 `pi`）部署须调仓库固定脚本，禁 `/tmp` 手写；缺执行器先派编码 Worker 隔离 worktree 沉淀、单测后部署。
 - `sched task submit --plan PLAN --task TASK --tier 1 --mode writable --base SHA --write-scope src/ --deps <任务ID> --resource <R> --body-file TASK.md`：只读用 `--mode read-only`；须规范填写 `--deps`（同时写入任务 `deps` 与 `depends_on` 字段）、`--write-scope`、`--resource`，供确定性 `brief_digest` 关联上游产物并命中作用域 `facts`/`decisions`；余见 `--help`。
 - **写范围严格校验与跨任务返工血缘**：每个 `--write-scope` 必须单独传入一个合法相对路径，严禁逗号拼接、路径穿越（`..`）或空项；违者返回 `INVALID_WRITE_SCOPE` 且不写入账本、不拉起 Worker。跨任务返工时必须显式传入 `--rework-of <TASK_ID>` 或 `--target-key`。
