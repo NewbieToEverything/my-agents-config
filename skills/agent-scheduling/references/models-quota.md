@@ -6,7 +6,9 @@
 
 - 共用 `~/.local/state/agent-scheduler/model-quota.json` 与 `quota-overrides.json`；探针只读、脱敏、单写者。
 - `sched quota status|refresh` 查询/重探；`sched quota mark-exhausted|clear` 按需标记或授权清理；参数见 `sched quota --help`。
-- 额度耗尽必须阻断；`reset_at` 仅作提示，须标记后重探或经授权 `clear`。未知/Copilot 缓存可用但不可派。
+- 额度耗尽必须阻断；`reset_at` 仅作提示，须标记后重探或经授权 `clear`。额度未知或仅有 Copilot 缓存时不可派发。
+- **Codex 主控复核**：沙箱内出现 `QUOTA_UNKNOWN`、超时或进程错误时，先核对探测时间和错误类型。按现役审批边界在宿主环境对受影响的提供方执行一次 `sched quota refresh --only codex,agy --json`（按需缩小名单，使用配置默认超时），再用 `sched quota status --json` 回读目标模型。仅输出脱敏状态。
+- **选模依据**：`QUOTA_OK` 且 `available=true` 才确认订阅额度可用。复核仍未知或宿主探测受阻时，记录原因并保留原模型约束，按 `WAIT_QUOTA` 处理。只有确证耗尽才按耗尽流程处置。`UNPROBED` 仅表示未探测，不能据此判断额度充足或替代模型更适合任务。
 
 ## 2. 模型与额度链
 
