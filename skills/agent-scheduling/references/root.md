@@ -7,6 +7,7 @@
 - 沿用主控预建计划（不重复 `plan init`）；账本唯一权威 `~/.local/state/agent-scheduler/plans/<project>/<plan_id>.json`，`STATUS.md`/`rules/CURRENT_PHASE.md` 只读，禁改/另建账本。
 - ROOT 记范围/非目标/约束/决定/事实/阻塞/证据；单条 `facts` 精简约 300 字以内，长细节落盘仅留路径/SHA 指针；长计划每推进约 5 个任务用 `sched plan update-context` 清理归档已过时局部事实，防活跃 Context 膨胀。`Context > 2 KiB` 裁至 `STATUS.md`，正文+Context ≤ 8,000 B，冻结指针 ≤ 64 KiB（Worker 先读），超限拒收。
 - `sched plan show` 示 `Context 字节占用：<bytes>`（软上限 2 KiB）；`sched plan update-context --plan <P> --facts "f1" ...`（仅 ROOT；六字段可重复禁 JSON 数组，未传留、传入换）。
+- **必读 `plugin_gates` 自动编排独立审查**：ROOT 必须读取 `sched plan show` 与 `brief_digest.plugin_gates` 中激活的门禁；若含 `independent_review` 且计划含代码改动任务（非纯只读调研），须在 `wait-external` 停泊或 `plan close` 关单前，自动安排不同于 ROOT 和所有代码改动 Worker 会话的只读审查任务（`--mode read-only`、`task_id` 含 `REVIEW`、产出非空审查证据，完工时间严格晚于最后一个代码改动任务）；纯只读计划豁免。审查后若发生代码返工或新代码提交，须重新安排独立审查。
 - `sched status --json` 只读；`sched tick`（timer 每 5s），禁并行 observer/重复投递（禁轮询见 `SKILL.md`）。
 - **ROOT 接管**：配额耗尽/失联时，launcher/ROOT、快照验证活跃 `main`/`main-*` 或独立操作员执行 `sched plan set-root --plan P --root-session <存活未归档非本计划 Worker> --reason '<原因>'`；旧 ROOT 失权、`root_history` 留痕；通知/决策/告警转新 ROOT 须 `set-launcher` 指向接替者。
 

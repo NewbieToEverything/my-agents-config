@@ -4,6 +4,7 @@
 
 ## 1. 即时预建账
 
+- **项目默认插件 Opt-Out**：`plan init` 自动继承项目配置中的默认插件；除用户指令明确要求不要或关闭某插件外，Launcher 严禁传递 `--no-plugin` 关闭项目默认插件。
 - 预检：`sched project check --project <P>` 只读核对配置/路径/Hook。
 - **锁模前核实额度**：主控先按任务难度和用户指定的模型选候选，再查 `sched quota status --json`。Codex 主控遇到 `QUOTA_UNKNOWN`、探测超时或进程错误，须先按 `references/models-quota.md` §1 在宿主环境复核。禁止仅凭沙箱探测失败或其他模型的 `UNPROBED` 就改选并锁定唯一 Worker 模型。复核仍未知时，保留用户指定的模型约束，按额度阻塞处理。
 - **严格只读与零任务闭环**：用户明确要求严格只读并禁止建计划/写状态时，不得强行 `sched plan init`。确需独立计划且建账已获允许时，优先让 ROOT 提交一个只读任务纳入标准验收与关单闭环，避免长期悬空；若 `tasks=[]` 且 ROOT 无法自行关单，launcher 必须在交付结果的同一轮同步执行 `sched plan close`，并归档、停机临时 ROOT，不得遗留孤儿 `ACTIVE` 计划。
