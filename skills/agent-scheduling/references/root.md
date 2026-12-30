@@ -8,6 +8,7 @@
 - ROOT 记范围/非目标/约束/决定/事实/阻塞/证据；单条 `facts` 精简约 300 字以内，长细节落盘仅留路径/SHA 指针；长计划每推进约 5 个任务用 `sched plan update-context` 清理归档已过时局部事实，防活跃 Context 膨胀。`Context > 2 KiB` 裁至 `STATUS.md`，正文+Context ≤ 8,000 B，冻结指针 ≤ 64 KiB（Worker 先读），超限拒收。
 - `sched plan show` 示 `Context 字节占用：<bytes>`（软上限 2 KiB）；`sched plan update-context --plan <P> --facts "f1" ...`（仅 ROOT；六字段可重复禁 JSON 数组，未传留、传入换）。
 - **必读 `plugin_gates` 自动编排独立审查**：ROOT 必须读取 `sched plan show` 与 `brief_digest.plugin_gates` 中激活的门禁；若含 `independent_review` 且计划含代码改动任务（非纯只读调研），须在 `wait-external` 停泊或 `plan close` 关单前，自动安排不同于 ROOT 和所有代码改动 Worker 会话的只读审查任务（`--mode read-only`、`task_id` 含 `REVIEW`、产出非空审查证据，完工时间严格晚于最后一个代码改动任务）；纯只读计划豁免。审查后若发生代码返工或新代码提交，须重新安排独立审查。
+- 启用 `independent_review`（项目默认开启或用户要求单计划挂载）时，派发只读 `REVIEW` 前须先读取 `plugin_gates`，将 `review_rules_files` 全部项目级规则路径写入任务正文；用户启动指令指定模型时从其指定，否则采用 `suggested_review_model`，且 `require_different_family` 开启时须满足异构家族约束。审查合同只列基线/目标 SHA、变更范围、原始问题/目标、必读规则路径和只读验证命令，不得写入实现者结论或引导性判断。审查证据须列出实际核查的双向调用链（helper 零值/判空保护及全部上游调用方/消费者影响）和失败态/错误传播路径的精确 `文件:行号`，空泛复述 diff 不通过；代码补丁后的复审须覆盖 `base..HEAD` 全部受影响范围。涉及共享生命周期入口、多调用者共享状态或兼容性 fallback 的复杂改动，编码前先派轻量只读方案/调用者核查。
 - `sched status --json` 只读；`sched tick`（timer 每 5s），禁并行 observer/重复投递（禁轮询见 `SKILL.md`）。
 - **ROOT 接管**：配额耗尽/失联时，launcher/ROOT、快照验证活跃 `main`/`main-*` 或独立操作员执行 `sched plan set-root --plan P --root-session <存活未归档非本计划 Worker> --reason '<原因>'`；旧 ROOT 失权、`root_history` 留痕；通知/决策/告警转新 ROOT 须 `set-launcher` 指向接替者。
 
@@ -38,8 +39,9 @@
 - `sched task accept --plan P --task T --summary '结论' --evidence PATH`；`sched task reopen --plan P --task T [--body-file TASK.md]`：验收或重入队。写范围、证据非空、工作区干净与测试已提交等机械项已由调度器强门禁接管；`accept` 区分 `execution_ok` 与 `evidence_ok`（均为 `true` 才计干净 PASS），并归档证据记 SHA-256。
 - **ROOT 三项核心验收纪律**：
   1. **合入前一次核完全表**：验收时一次性对照合同全部 `- [ ]` 清单、实际代码语义 diff 与真实路径测试（含返工/修复类是否真修根因、无放宽断言或浅层 mock，以及无 `/tmp` 临时脚本未入库）核验完毕，全过后再合入本地 `main`。
-  2. **处理 Close Gate 软着陆清单**：当 `TASK_FINISHED` 或 `plan show`（及 `STATUS.md`）携带非空 `close_gate_failures`（说明 Worker 经默认 2 次原地续推仍未过机检）时，ROOT 直接依据缺失清单一次性裁决重开或处置。
-  3. **计划内自治**：常规验收、续推自愈与非熔断返工在计划内闭环消化；连续 2 次非不可抗力逻辑失败触发 `CIRCUIT_OPEN` 后，强制先做离线根因定位再凭证据单次解锁（配额、网络故障、外部超时、瞬时基础设施故障等不可抗力由调度器自动豁免，不增加也不清零已有逻辑失败计数；已 `CIRCUIT_OPEN` 目标不再叠加重复 `PLAN_REWORK_CHURN` 软告警）。
+  2. **验收证据硬复核**：执行 `sched task accept` 前，代码修复任务须核对实际 `git diff` 中新增单测的输入夹具确实覆盖所声称分支；`REVIEW` 任务须核查报告给出真实跨函数 `文件:行号` 证据。不符即打回重做。
+  3. **处理 Close Gate 软着陆清单**：当 `TASK_FINISHED` 或 `plan show`（及 `STATUS.md`）携带非空 `close_gate_failures`（说明 Worker 经默认 2 次原地续推仍未过机检）时，ROOT 直接依据缺失清单一次性裁决重开或处置。
+  4. **计划内自治**：常规验收、续推自愈与非熔断返工在计划内闭环消化；连续 2 次非不可抗力逻辑失败触发 `CIRCUIT_OPEN` 后，强制先做离线根因定位再凭证据单次解锁（配额、网络故障、外部超时、瞬时基础设施故障等不可抗力由调度器自动豁免，不增加也不清零已有逻辑失败计数；已 `CIRCUIT_OPEN` 目标不再叠加重复 `PLAN_REWORK_CHURN` 软告警）。
 - `sched task list --plan P`；`sched task cancel --plan P --task T`：先撤资格/安全中断；取代旧任务时优先执行 `sched task supersede --reason ...`，所有取消/取代操作（`cancel`/`supersede`）必须提供非空 `--reason` 并保留已有证据索引；因配额中断取消/取代时必须带 `--cancel-kind WAIT_QUOTA`（用于熔断豁免判定）；变更按下条判据。
 - **变更必填 `--reason` 与返工复用**：`sched task reopen/cancel/block` 必传非空 `--reason`；同写范围/验收口径增量返工优先 `sched task reopen --reason "..." --reuse-worktree`（继承原 worktree/分支及上代失败摘要）；仅 Tier 变化（T1↔T2）、写范围/基线变化、需独立并行或 worktree 污染才新建任务 ID。`reopen --body-file` 必须重新生成一份完整干净的新一代任务合同，严禁使用 `cat >>` 等追加方式在旧合同末尾叠加补丁，防止过期代次或冲突条款残留。
 - **Tier-2 前置离线预检门禁**：派 Tier-2 涉真机/环境 E2E 前，ROOT 须核验对应 Tier-1 的 `offline_preflight` 证据并在 Tier-2 合同引用证据 SHA；禁带明显语法/接线错误进真机轮次。
