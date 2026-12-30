@@ -48,7 +48,7 @@
 - **失败包批处理与返工止损**：Tier-2 失败后 ROOT 汇总结构化失败包按根因分层，同验收边界问题合并为批量 Tier-1 任务，禁“一行报错单开新任务”与 T1↔T2 单点乒乓。同一目标连续返工触发硬熔断 `REWORK_CIRCUIT_OPEN` 时，按既有离线门禁/诊断证据流程申请单次解锁；仅通过 `--breaker-override-reason` 与 `--breaker-evidence`（指向已存在的非空证据文件）申请，并留审计。熔断时将 `CIRCUIT_OPEN` 投影到 `STATUS.md` 与 `brief_digest`；若该轮仍未干净通过，下一轮立即再次熔断。`sched task submit` 或 `reopen` 回显 `rework_warning`（`reason=PLAN_REWORK_CHURN`、`action=alert_only_not_stopped`）或收到同类巡检告警时，视为软预警而非硬熔断，但须立即停止盲目 `reopen` 及连续新建同前缀/版本后缀探针来掩盖重试，暂停派发并转向离线诊断或修复公共入口。只有在根因与修复路径明确后，才恢复必要派发。
 - 证据目录仅存放本次报告、日志与验收产物；可复用脚本迁入目标仓受控工具目录，且不得包含密钥或私有配置，禁止滞留私有证据目录形成资产孤岛。
 - ROOT 须核验 `TASK_FINISHED` 代码/实测/证据才释放依赖；禁以 `plan close` 代逐项核验，覆盖全计划含前代。
-- **收尾合入**：计划全部任务进入终态（`DONE`/`CANCELLED`）、无 `OPEN` 决策且测试/门禁全绿后，ROOT 须立即核验并执行 `sched plan close`；若因等待外部事件（如上游 PR review/merge 或用户明确暂缓）暂不能关单，立即执行 `sched plan wait-external --reason "<具体原因>"` 登记外部等待（恢复派单需解除时可执行 `sched plan clear-wait`；`task submit`/`task reopen`/`plan close` 均自动清除该标记），待条件满足后立即执行 `sched plan close`。合入、推送与回收按 `references/closeout.md`。
+- **收尾合入**：计划全部任务进入终态（`DONE`/`CANCELLED`）、无 `OPEN` 决策且测试/门禁全绿后，ROOT 须立即核验并执行 `sched plan close`；若因等待外部事件（如上游 PR review/merge 或用户明确暂缓）暂不能关单，立即执行 `sched plan wait-external --reason "<具体原因>"` 登记外部等待（恢复派单需解除时可执行 `sched plan clear-wait`；`task submit`/`task reopen`/`plan close` 均自动清除该标记），待条件满足后立即执行 `sched plan close`。进入 `waiting_external` 停泊前/时须立刻将全部已终结 Worker（`DONE`/`CANCELLED`/`SUPERSEDED`）`archive + kill` 清零；停泊期**默认保留 ROOT 热待命**（仅用户明确要求冷停泊且满足干净停泊前提时才允许 `archive + kill`），并完整保留关联 PR 分支与工作树（仅做洁净度核验不删树；需返工时经 `sched task submit` 基于现役 PR 分支 HEAD 新拉隔离工作树，严禁原地强改已终结工作树），安全回收统一延后至 `sched plan close`。合入、推送与回收按 `references/closeout.md`。
 
 ## 4. Tier-1 与 Tier-2
 

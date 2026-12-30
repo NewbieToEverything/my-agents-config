@@ -29,7 +29,7 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 - **重开 `CLOSED`**：依次 `sched plan reopen --project <P> --plan <PLAN>` → `archive_session(..., archived=false)` + `revive_session(...)` → `send_session(...)`；禁 ROOT 复活后自行 reopen，防 `CLOSED+alive` 过渡态。
 - ROOT working 循环偏航且排队消息未消费，主控即 mid-turn steer；不可用先中断当前回合再投递。
 - **`PLAN_ROOT_PREP_TIMEOUT` 止损**：`read_session` 核对；若 ROOT 仍读文档未写 `BODY.md`，即 mid-turn `steer` 叫停，本回合写出最小 `BODY.md` 并 `sched task submit`，或 `sched plan request-input`；`steer` 不可用先中断再投递。
-- **`PLAN_CLOSEOUT_PENDING` 处置**：收到该告警先核查是否属合法外部等待，属实则通知对应 ROOT 执行 `sched plan wait-external --reason "<具体原因>"` 登记；否则督促 ROOT 立即收尾关单，不越权代关单。
+- **`PLAN_CLOSEOUT_PENDING` 处置**：收到该告警先核查是否属合法外部等待，属实则通知对应 ROOT 执行 `sched plan wait-external --reason "<具体原因>"` 登记并默认保留 ROOT 热待命（不得顺手提议或擅自停机）；否则督促 ROOT 立即收尾关单，不越权代关单。
 - **`PLAN_ROOT_STAGNANT` 核查口径**：该告警只告警不停机，且底座已豁免调度器托管在途/等待态（`SPAWNING`、`READY_CHECK`、`SENDING`、`WAIT_QUOTA` 等；全终态待关单另归 `PLAN_CLOSEOUT_PENDING`）。按载荷定向核查：若 `stagnant_reason="zero_task_root_idle"`，核对 ROOT 最终输出并决定派单或立即关单；若有 `intervention_tasks`、`intervention_task_count` 或 `intervention_task_summary`，排查载荷指向的任务并唤醒或介入。准确区分 `AWAITING_ACCEPTANCE`、`BLOCKED`、`TRUST_REQUIRED`、`QUOTA_STOPPED`，禁被动空等。
 - **`PLAN_REWORK_CHURN` 软预警纠偏**：该告警为 `alert_only_not_stopped`，不等于 `REWORK_CIRCUIT_OPEN` 硬熔断。核查任务代次及同词干子任务列表，确认是否有重复重开或探针堆叠；仅做一次定向纠偏，要求 ROOT 暂停相关派发、离线诊断或修复公共入口，不强杀正常会话，也不连续新建同前缀/版本后缀任务掩盖重试。
 - **`request-input` 驳回口径**：驳回可自动化恢复的人工兜底请求，例如手工配置测试环境、处理隔离冲突或脚本缺口、断开日常终端；要求 ROOT 先执行既有自动化/预检并附失败证据。仅用户亲手凭据/2FA/系统安全弹窗、不可软件恢复的物理断连，或真实产品/范围权衡可转交用户。
@@ -47,4 +47,4 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 - 执行 `sched plan show` 读取该计划派单，**不再重复 `sched plan init`**；只按该 runbook 推进、派单、弹窗、收件；
 - `references/closeout.md` 仅验收后收尾按需读取（含 `sched pack`、plan pin/gc 与 worktree 回收）；
 - 已锁定 `allowed_models` 时首条消息声明“已锁定模型，仅跳过前期选模与退让调研（models-quota.md / rules/MODELS.md 与 sched quota status），不豁免运行期 `WAIT_QUOTA` / `QUOTA_UNKNOWN` 异常阻塞处置”；未锁定选/换模型/额度排查读 `references/models-quota.md`；
-- **收尾与归档 ROOT（“不打扰”边界）**：指示 ROOT 用 MCP `send_session` 回复启动者；“不打扰”仅指不向正常执行的活跃会话发无关催促；已 `CLOSED` 计划回报结项的非受保护临时 ROOT，收到回报即确认归档停止（核验 `sched plan show` 为 `CLOSED` 且 Worker 已清，若仍存活立即 `archive + kill`，不因缺回信久等，禁以“不打扰”搁置）。
+- **收尾与归档 ROOT（“不打扰”边界）**：指示 ROOT 用 MCP `send_session` 回复启动者；“不打扰”仅指不向正常执行的活跃会话发无关催促；已 `CLOSED` 计划回报结项的非受保护临时 ROOT，收到回报即确认归档停止（核验 `sched plan show` 为 `CLOSED` 且 Worker 已清，若仍存活立即 `archive + kill`，不因缺回信久等，禁以“不打扰”搁置）；处于 `waiting_external` 的计划**默认保留 ROOT 热待命**，主控不得顺手提议或擅自停机，仅当用户明确要求冷停泊且满足干净停泊前提（无活跃 Worker、无未决 `OPEN` 决策、无未终结任务）时才允许 `archive + kill`（调度器此时自动静默死 ROOT 告警，恢复返工时再拉起）。
