@@ -48,3 +48,8 @@ sched plan init --project <P> --plan <PLAN> --root-session <ROOT_SID> --launcher
 - `references/closeout.md` 仅验收后收尾按需读取（含 `sched pack`、plan pin/gc 与 worktree 回收）；
 - 已锁定 `allowed_models` 时首条消息声明“已锁定模型，仅跳过前期选模与退让调研（models-quota.md / rules/MODELS.md 与 sched quota status），不豁免运行期 `WAIT_QUOTA` / `QUOTA_UNKNOWN` 异常阻塞处置”；未锁定选/换模型/额度排查读 `references/models-quota.md`；
 - **收尾与归档 ROOT（“不打扰”边界）**：指示 ROOT 用 MCP `send_session` 回复启动者；“不打扰”仅指不向正常执行的活跃会话发无关催促；已 `CLOSED` 计划回报结项的非受保护临时 ROOT，收到回报即确认归档停止（核验 `sched plan show` 为 `CLOSED` 且 Worker 已清，若仍存活立即 `archive + kill`，不因缺回信久等，禁以“不打扰”搁置）；处于 `waiting_external` 的计划**默认保留 ROOT 热待命**，主控不得顺手提议或擅自停机，仅当用户明确要求冷停泊且满足干净停泊前提（无活跃 Worker、无未决 `OPEN` 决策、无未终结任务）时才允许 `archive + kill`（调度器此时自动静默死 ROOT 告警，恢复返工时再拉起）。
+- **执行白名单与严禁下场红线**：
+  - **允许操作白名单**：主控仅负责用户意图对接、`sched` 计划生命周期与只读状态查询（`plan init/show/list/status/decide/close`、`project check`、`session check-root` 等）、向 ROOT 传达指令与收集汇报，以及用户**显式指定**的纯只读前置核查或“直接运维（不建计划）”操作。
+  - **严禁越权下场**：任务归属受管计划（尤其是 `ACTIVE` / `waiting_external` 计划）后，严禁主控亲自下场执行任何开发、调试、构建、单测、基线对照测试、实机 E2E、宿主复算、部署验证或拉起后台测试进程；严禁在计划台账与证据目录之外产出“野生”执行结果或中途接管执行。
+  - **ROOT 请求纯路由**：收到 ROOT 经 `request-input` 或跨会话消息发来的请求后，绝不得代 ROOT 下场执行技术操作——属于人工决策、风险授权（如 `waive-gate`）、范围变更或人工物理环境操作的，仅简洁转达用户，待用户拍板后经 `sched plan decide` 或消息写回；属于计划内复算、对照测试、脚本验证、排障或部署核查等可执行工作的，直接退回 ROOT，指示其按计划治理派发受管 Worker 完成。
+  - **误触发即时止损**：执行前自检一旦发现即将对受管计划跑测试、改文件或做重型复算，须立即中止，将上下文交还 ROOT 经受管任务推进，不以“顺手验证一下”为由越权操作。

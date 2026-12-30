@@ -14,6 +14,7 @@ description: Agent Manager 多会话调度：发起/接管/验收/收尾 sched �
 
 - 保护当前会话、ROOT、`main`、`main-*`、Hermes 及无关会话；仅控本计划 Worker 精确 ID。
 - **严禁无计划孤儿 ROOT**：命名含 `root`、主控委派或 revive/接管的 ROOT 须有绑定精确 `--root-session`/`--launcher` 的 `ACTIVE` 计划；建账失败不得当 ROOT，普通子会话禁名 `*-root`。
+- **严禁主控下场 / 双向委派边界**：受管计划内的执行与验证一律由 ROOT 派发受管 Worker 完成，ROOT 不得经 `request-input` 或跨会话消息反向甩活主控；主控只做计划生命周期、只读状态查询与用户**显式指定**的纯只读核查或直接运维（不建计划），严禁亲自下场。
 - 禁改 AM DB/schema（凭据、隐私及隐藏配置底线见全局 `AGENTS.md`）。
 - 上下文压缩后最小回读：主控/ROOT 读 `sched plan show`（Context > 2 KiB 再读 `STATUS.md`），Worker 读本代合同与 `sched plan show`；禁重读全套规则/历史，新事实用 `sched plan update-context` 写回。
 - 禁轮询/等待：禁 `sleep`/延时/`wait_for_session`/`wait_session`/`agent-manager wait`/循环 `sched task list`/`sched status`/`read_session`；派单后无验收/审批/可派事项即回 `idle` 等 `sched` 5s tick（working 会阻塞推送）。
