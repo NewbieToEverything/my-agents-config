@@ -2,7 +2,7 @@
 
 ## 主控新建与恢复计划速查分流卡
 
-- **新建计划**：先运行 `sched project check --project <p> --json`，核对默认插件、门禁与模型摘要并核额度；再直接 `plan init`，将后续工作移交 ROOT。详见下文即时预建账。
+- **新建计划**：先运行 `sched project check --project <p> --json`，核对默认插件、门禁与模型摘要并核额度；禁止为确认模型或插件配置而翻查调度器源码、主配置文件或配置备份；再直接 `plan init`，将后续工作移交 ROOT。详见下文即时预建账。
 - **恢复在途或停泊计划**：主控仅 `plan show/list`、按需 `set-launcher` 并通知 ROOT；`clear-wait`、派发和重开任务均由 ROOT 执行。`CLOSED` 计划按下文既有重开流程办理。
 - **角色拒绝**：立即转交 ROOT；不得翻查源码确认角色。
 
