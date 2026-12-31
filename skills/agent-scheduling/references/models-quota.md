@@ -1,25 +1,8 @@
 # 模型与额度
-
-选模型、`sched task handover` 或排查额度时读取本文件。
-
-## 1. 共享状态与命令
-
-- 共用 `~/.local/state/agent-scheduler/model-quota.json` 与 `quota-overrides.json`；探针只读、脱敏、单写者。
-- `sched quota status|refresh` 查询/重探；`sched quota mark-exhausted|clear` 按需标记或授权清理；参数见 `sched quota --help`。
-- 额度耗尽必须阻断；`reset_at` 仅作提示，须标记后重探或经授权 `clear`。额度未知或仅有 Copilot 缓存时不可派发。
-- **Codex 主控复核**：沙箱内出现 `QUOTA_UNKNOWN`、超时或进程错误时，先核对探测时间和错误类型。按现役审批边界在宿主环境对受影响的提供方执行一次 `sched quota refresh --only codex,agy --json`（按需缩小名单，使用配置默认超时），再用 `sched quota status --json` 回读目标模型。仅输出脱敏状态。
-- **选模依据**：`QUOTA_OK` 且 `available=true` 才确认订阅额度可用。复核仍未知或宿主探测受阻时，记录原因并保留原模型约束，按 `WAIT_QUOTA` 处理。只有确证耗尽才按耗尽流程处置。`UNPROBED` 仅表示未探测，不能据此判断额度充足或替代模型更适合任务。
-
-## 2. 模型与额度链
-
-- **DeepSeek 链**：`ds-auto-zen`（免费/TUI limit）→ `ds-auto-go`（Go）→ `ds-auto-official`（不限额；余额异常阻断）。跨项目按请求起点跳过耗尽档，遵守 `allowed_models`/禁退让；free 耗尽可用 OpenCode，保留原链；Muse/SubQ 仅显式；Go 周/月耗尽不影响 rolling。
-- **Vercel Hy4 High**：profile `vercel-hy4-high`，模型 `vercel/tencent/hy4-flash#high`，footer `Build · Tencent Hy4 Flash Vercel AI Gateway · high`。与 DeepSeek 并列后备（显式/`allowed_models`）。按 credits（`/v1/credits`、vercel/gateway）余额/Token Pass 判定；未知/耗尽阻断。
-- Hy4 全局 worker 最多 1 会话；占用时其余等待报 `MODEL_SESSION_BUSY` 或改选 OpenCode DeepSeek，释放后自动续派。
-- **订阅锁模**：Copilot `claude-haiku-5.5` low（补丁/单测/文档）；Codex `gpt-6-luna` low（攻坚/安全/夹具，状态栏 `GPT-6-Luna low`）；AGY `agy:gemini-helium` low（实施/构建）与 `agy:gemini-4-neon-high`（显示名 Gemini Neon (High)，effort high）并存。按额度/能力显式选择；耗尽停派，禁自动退让/未批准模型/跨订阅顶替。
-
-## 3. 等待、耗尽与交接
-
-- 受阻 `WAIT_QUOTA` 复查；TUI/全局耗尽 `QUOTA_STOPPED`，聚合报 ROOT，非完工；禁因快照耗尽强杀。
-- 仅 DeepSeek 链自动接手（≤2 次）；其他由 ROOT 经 `sched task handover` 换模型，耗尽硬拒。
-- `sched task handover --plan P --task T --model ID [--note TEXT]` 或 `--profile opencode-deepseek`：核额度、撤旧代、停回读并复用 worktree，保留任务 ID、增加代次；参数见 `sched task handover --help`。
-- 撤资格/核停后再重启，保留 worktree 与进度。
+选模型、`sched task handover` 或排查额度时读取；动态模型清单/能力/默认锁定从 `sched project check --project P --json` 的 `dispatch_summary.models` 读取，不在文档维护静态副本。
+## 1. 共享状态、受控刷新与交接
+- 共用调度器状态目录下 `model-quota.json` 与 `quota-overrides.json`（默认路径可被配置覆写）；探针只读、脱敏、单写者；参数与默认超时以 `sched quota --help` 为准。
+- 额度状态：`QUOTA_OK` 且 `available=true` 才确认可用；`UNPROBED` 仅表示未探测，不可据此判足或改选；`QUOTA_UNKNOWN` 不可派发，须按受控流程复核；`QUOTA_EXHAUSTED` 必须阻断，`reset_at` 仅作提示，须标记后重探或经授权 `clear`。`sched quota status --json` 查询；`sched quota mark-exhausted`/`clear` 按 `--help` 必填参数及授权使用。
+- **受控 `sched quota refresh`**：仅当 `QUOTA_UNKNOWN`/探测超时/进程错误或运行期持续未自愈、快照明显过期时，按现役审批边界在宿主环境执行一次定向 `sched quota refresh --only <provider> [--timeout <秒>]`（名单按需缩小，默认超时用配置），再以 `sched quota status --json` 回读；只输出脱敏状态，禁高频轮询/抢刷。复核仍未知或宿主探测受阻时记录原因并保留原模型约束，按 `WAIT_QUOTA` 处理；仅确证耗尽才按耗尽流程处置。
+- 受阻 `WAIT_QUOTA` 复查；界面/全局耗尽 `QUOTA_STOPPED` 聚合报 ROOT，非完工；禁因快照耗尽强杀。只有配置允许的自动退让按调度器规则执行，禁止未批准模型或跨订阅顶替。
+- 换模型由 ROOT 走 `sched task handover --project P --plan PLAN --task T (--model ID | --profile PROFILE) [--note TEXT]`：先核额度、撤旧代、停回读并复用 worktree，保留任务 ID 并增加代次，耗尽硬拒；参数与可用 profile 以 `sched task handover --help` 及 `dispatch_summary.models` 为准，不写死替代链或次数。撤资格/核停后再重启，保留 worktree 与进度。
