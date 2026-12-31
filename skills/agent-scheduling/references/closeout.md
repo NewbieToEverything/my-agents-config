@@ -1,7 +1,7 @@
 # 收尾与 Close Gate
 ROOT 终报/归档/回收 worktree 时读；`local_clean`/`oss_pr`、`merge_ref`、停泊留 ROOT、归档与安全回收由本文件独管。
 ## 1. 计划关闭与归档
-- `sched plan close --project P --plan PLAN` 是唯一收尾门：最新任务 `DONE`/`CANCELLED`、前代 `SUPERSEDED`；先处置全树再清 Worker，失败禁标 `CLOSED`；`OPEN` 决策/证据/worktree 由底座门禁校验。关单前确认全部任务已通过 `references/root.md` 验收与测试固化门禁；`--retain`/`--retain-file`/`--override-reason`/`--pr-merged` 等参数见 `sched plan close --help`。
+- `sched plan close --project P --plan PLAN` 是唯一收尾门：最新任务 `DONE`/`CANCELLED`、前代 `SUPERSEDED`；先处置全树再清 Worker，失败禁标 `CLOSED`；`OPEN` 决策/证据/worktree 由底座门禁校验。关单前确认全部任务已通过 `references/root.md` 验收、E2E 事实回执闭环与 `record-e2e-triage` 处置；`--retain`/`--retain-file`/`--override-reason`/`--pr-merged` 等参数见 `sched plan close --help`。
 - ROOT 终报前须撤资格/原生中断并按 `Archive → 验 archived=true → Kill → 验 running=false` 清全代 Worker（或列阻塞/交接清单）；进入 `waiting_external` 停泊前/时同样须将全部已终结 Worker（`DONE`/`CANCELLED`/`SUPERSEDED`）立刻 `archive + kill` 清零；收尾前确认各 Worker 已各自 `close_terminal` 其嵌套终端（拒关他会话终端），ROOT 关闭自身嵌套终端（含交互式认证终端，杀 pane/删行不 archive）并验无残留，不得留外部/无主终端，再清子归档父。
 - 归档/Kill ROOT 前必 `sched session check-root <ROOT_SID>`（参数见 `--help`）；`ACTIVE` 禁直接归档/Kill，先催收/显式异常接管（inventory/清子/worktree/终父）。`waiting_external` 停泊期**默认保留 ROOT 热待命**（不得顺手提议或擅自停机），仅在用户明确要求冷停泊且满足干净停泊前提（无活跃 Worker、无未决 `OPEN` 决策、无未终结任务）时作为受控例外允许 `archive + kill`（调度器自动静默死 ROOT 告警，恢复返工时再拉起）；最终 `CLOSED` 后必须立即 `archive + kill` 临时 ROOT。ROOT 按 `references/root.md` 用 MCP `send_session` 发 `CLOSED` 回执。
 ## 2. 归档打包与生命周期
