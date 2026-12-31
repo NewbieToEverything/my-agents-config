@@ -6,7 +6,7 @@ description: Agent Manager 多会话调度：发起/接管/验收/收尾 sched �
 ## 适用范围
 - 仅 AM 管理的会话/工作流适用（独立 CLI/tmux 等无 AM 进程的会话不启用调度，禁调度/冒充/接触队列）；归属按绑定/快照；授权维护可独立；项目规则仅可补本地参数或加严，不得放宽本 Skill；专项规则不扩权。
 ## 全员通用安全红线
-- 保护当前会话、ROOT、`main`、`main-*`、Hermes 及无关会话；仅控本计划 Worker 精确 ID。
+- 保护当前会话、ROOT、`main`、`main-*`、受保护主会话 及无关会话；仅控本计划 Worker 精确 ID。
 - **严禁无计划孤儿 ROOT**：命名含 `root`、主控委派或 revive/接管的 ROOT 须有绑定精确 `--root-session`/`--launcher` 的 `ACTIVE` 计划；建账失败不得当 ROOT，普通子会话禁名 `*-root`。
 - 禁改 AM DB/schema（凭据、隐私及隐藏配置底线见全局 `AGENTS.md`）。
 - 上下文压缩后最小回读：主控/ROOT 读 `sched plan show`（Context > 2 KiB 再读 `STATUS.md`），Worker 读本代合同与 `sched plan show`；禁重读全套规则/历史，新事实用 `sched plan update-context` 写回；受管计划执行/验证归受管 Worker，主控与 ROOT 委派边界见 `references/launcher.md`、`references/root.md`。
