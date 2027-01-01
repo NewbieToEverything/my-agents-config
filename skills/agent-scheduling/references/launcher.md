@@ -6,7 +6,7 @@
 - **角色拒绝**：立即转交 ROOT；不得翻查源码确认角色。
 ## 1. 即时预建账
 - **项目默认插件 Opt-Out**：`plan init` 自动继承项目配置默认插件；除用户指令明确要求不要或关闭某插件外，严禁传递 `--no-plugin`。
-- **预检、锁模与额度**：`sched project check --project <P> --json` 只读核对配置/路径/Hook/门禁/插件/`dispatch_summary.models`；`sched quota status --json` 查实时额度（纯读缓存加 `--no-refresh`），参数以 `sched <subcmd> --help` 为准。锁模前主控按任务难度和用户指定模型选候选；遇 `QUOTA_UNKNOWN`、探测超时或进程错误按 `references/models-quota.md` 自动刷新单次兜底在宿主复核（禁手工大段排查），禁止仅凭沙箱探测失败或其他模型 `UNPROBED` 就改选并锁定唯一 Worker 模型；复核仍未知时保留用户指定模型约束，按额度阻塞处理。
+- **预检、锁模与额度**：`sched project check --project <P> --json` 只读核对配置/路径/Hook/门禁/插件/`dispatch_summary.models`；`sched quota status` 查实时额度（纯读缓存加 `--no-refresh`），参数以 `sched <subcmd> --help` 为准。锁模前主控按任务难度和用户指定模型选候选；遇 `QUOTA_UNKNOWN`、探测超时或进程错误按 `references/models-quota.md` 自动刷新单次兜底在宿主复核（禁手工大段排查），禁止仅凭沙箱探测失败或其他模型 `UNPROBED` 就改选并锁定唯一 Worker 模型；复核仍未知时保留用户指定模型约束，按额度阻塞处理。
 - **新建/替换 ROOT（含 `facts`、`spawn-root`、`profile`）**：优先 `sched plan init --spawn-root --profile <PROFILE>` / `sched plan spawn-root --project <P> --plan <PLAN> --profile <PROFILE>`，禁手工 `create_session` 建计划外孤儿 ROOT；纳管既有会话取精确 `ROOT_SID` 即**不等启动/Trust** 执行：
   ```text
   sched plan init --project <P> --plan <PLAN> (--root-session <ROOT_SID> | --spawn-root --profile <PROFILE>) --launcher <MAIN_SID> --goal <G> --facts "<F>" --json
