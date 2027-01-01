@@ -14,7 +14,7 @@
   临时拉起会话禁传初始 `prompt`（防启动竞态锁默认模型）；须空启动，确认模型/footer 就绪再 `send_session`。
 - `plan init` 硬门禁：非空 `--facts`、拒 JSON 数组；六字段 `--scope`/`--non-goals`/`--constraints`/`--decisions`/`--facts`/`--blockers` 可重复。`--facts` 仅保留高信噪比项目事实、验收基线与导航指针：目标/非秘密入口、基线/候选产物、3–5 必读文件/章节、禁搜目录/网段；禁 `--allow-empty-facts`/宽泛目录清单。
 - **验收规范冻结与防诱导**：边界/判据明确的任务，`plan init` 前冻结验收规范写入 `--facts`；含“阶段 1 全仓盘点/测试基线审查”或重度探索调研，Brief 与 `facts` 须显式指明只读 Worker 执行，禁写“以 ROOT 只读核查为准”等诱导 ROOT 全仓扫描的措辞。
-- **规模与合入统筹**：预计超过 30 个任务的跨阶段工程按独立可验收里程碑拆 2–3 个波次计划，避免账本与状态索引膨胀；同仓多 writable 计划须错峰合入（独立 worktree 开发可并行、合入主干串行，统筹放行顺序，避免并发推进 `origin/main` 触发中间集成返工）。
+- **规模与合入统筹**：预计超过 30 个任务的跨阶段工程按独立可验收里程碑拆 2–3 个波次计划，避免账本与状态索引膨胀。同仓计划可在独立 worktree 并行开发，主控核对实际变更、代码与接口依赖及共享资源，按验收就绪先后分批串行合入。仅在有前置依赖、实际冲突、必要资源被占用或主线正在合入时安排等待，并写明解除条件。不得仅因其他计划先启动或仍为 `ACTIVE` 而要求等待。
 - **会话绑定与孤儿补救**：`--root-session`/`--launcher` 必用精确会话 ID，主控必填自身 ID（或即时 `sched plan set-launcher --project <P> --plan <PLAN> --launcher <MAIN_SID>`）；仅 `sched plan init` 成功后进入 `ACTIVE` 巡检与单跳告警（`spawned_by` 不自动唤醒上级；建账失败即停，不作 ROOT）。未纳管 ROOT 继续调度时用真实 `ROOT_SID`/`--launcher` 补 `sched plan init`，否则定位 ROOT 并按普通会话明确看守人。
 - **调度器只告警、主控管 ROOT `waiting`**：`ROOT_INPUT_REQUIRED` 单跳通知（`alert_only_not_stopped`），禁代点/自动扩权；主控只处理 ROOT 自身弹窗，不越级代点 Worker（归各自 ROOT），放行按 `SKILL.md`。
 - **原生派单与信息边界**：受支持工具走 `sched task submit` 原生派单，禁 `agent-manager spawn` 绕过，未接入按阻塞上报；`plan init` 前以 `sched task submit --help` 核实参数；`--facts` 仅保留高信噪比项目事实、验收基线与导航指针；禁 ROOT 翻调度器源码/收尾产物。
