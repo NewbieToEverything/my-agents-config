@@ -42,3 +42,4 @@
 - 网页获取、交互或 GitHub 网页/API 操作前：读取 `~/projects/my-agents-config/rules/BROWSER_RULES.md`。
 - 在 Agent Manager 管理的会话/工作流中（仅此范围适用），开始、恢复、派单、验收或收尾前读取 `~/projects/my-agents-config/skills/agent-scheduling/SKILL.md`，并按角色/阶段读取对应 `references/*.md`。独立会话仅遵守普通全局与项目规则。
 - 开发或修改 Agent 消息/收件/提醒/推送机制前：读取 `~/projects/my-agents-config/rules/AGENT_MESSAGING_TESTING.md` 并按其强制 E2E 流程执行。
+- 开发、修改或独立审查真实外部 CLI 输出/事件 schema 的适配器、解析器、安装器、测试夹具或 E2E 辅助工具前：读取 `~/projects/my-agents-config/rules/EXTERNAL_CLI_SCHEMA_RULES.md`。

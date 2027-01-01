@@ -32,6 +32,7 @@
 ## 夹具与证据要求
 
 - 每场景独立临时目录、唯一会话名（避开 `main`/`main-*`/`Hermes`）；等待精确 footer（默认 `Build · DeepSeek V4.1 Flash 1214 OpenCode Go · max`）。
+- 涉及真实外部 CLI 输出/事件 schema 的适配器与夹具，同时遵循 `rules/EXTERNAL_CLI_SCHEMA_RULES.md`，不得仅凭合成 payload/单测/mock 判定 schema 契约。
 - 临时 debug profile：`agent-manager env show <base> --json` 程序化复制配置到新 profile 并追加 debug env；禁止打印值/凭据；finally 中 `env rm` 并回读确认消失。
 - debug 日志按运行记录偏移切片；采集 `agent-manager snapshot --json`、`agent-manager-cli inbox-count <sid> --head --json` 高频/里程碑采样、机制对应 transcript（OpenCode `opencode session export`；Codex rollout/thread_history；agy `transcript_full.jsonl`；仅脱敏必要字段）、状态/步数/时间线、debug 事件与逐次判定。
 - 输出目录保留脱敏证据与失败现场；结论输出逐次时间线、PASS/FAIL 与整体非零退出码。
