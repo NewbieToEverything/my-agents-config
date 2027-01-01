@@ -23,5 +23,5 @@ description: Agent Manager 多会话调度：发起/接管/验收/收尾 sched �
 | 主控预建账、项目预检与启动期 Trust | `references/launcher.md` |
 | ROOT 推进、派单、验收与收件 | `references/root.md` |
 | ROOT 收尾、合入 `merge_ref`、`sched pack`、pin/gc 与回收 | `references/closeout.md` |
-| 选模型、`handover`、额度状态与受控刷新 | `references/models-quota.md` |
+| 选模型、`handover`、额度状态与自动刷新兜底 | `references/models-quota.md` |
 | Worker 合同（内联） | `references/worker-contract.md` |

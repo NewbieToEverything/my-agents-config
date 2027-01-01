@@ -6,18 +6,18 @@
 - **角色拒绝**：立即转交 ROOT；不得翻查源码确认角色。
 ## 1. 即时预建账
 - **项目默认插件 Opt-Out**：`plan init` 自动继承项目配置默认插件；除用户指令明确要求不要或关闭某插件外，严禁传递 `--no-plugin`。
-- **预检、锁模与额度**：`sched project check --project <P> --json` 只读核对配置/路径/Hook/门禁/插件/`dispatch_summary.models`；`sched quota status --json` 查实时额度，参数以 `sched <subcmd> --help` 为准。锁模前主控按任务难度和用户指定模型选候选；遇 `QUOTA_UNKNOWN`、探测超时或进程错误按 `references/models-quota.md` 第 1 节在宿主环境复核，禁止仅凭沙箱探测失败或其他模型 `UNPROBED` 就改选并锁定唯一 Worker 模型；复核仍未知时保留用户指定模型约束，按额度阻塞处理。
+- **预检、锁模与额度**：`sched project check --project <P> --json` 只读核对配置/路径/Hook/门禁/插件/`dispatch_summary.models`；`sched quota status --json` 查实时额度（纯读缓存加 `--no-refresh`），参数以 `sched <subcmd> --help` 为准。锁模前主控按任务难度和用户指定模型选候选；遇 `QUOTA_UNKNOWN`、探测超时或进程错误按 `references/models-quota.md` 自动刷新单次兜底在宿主复核（禁手工大段排查），禁止仅凭沙箱探测失败或其他模型 `UNPROBED` 就改选并锁定唯一 Worker 模型；复核仍未知时保留用户指定模型约束，按额度阻塞处理。
 - **新建/替换 ROOT（含 `facts`、`spawn-root`、`profile`）**：优先 `sched plan init --spawn-root --profile <PROFILE>` / `sched plan spawn-root --project <P> --plan <PLAN> --profile <PROFILE>`，禁手工 `create_session` 建计划外孤儿 ROOT；纳管既有会话取精确 `ROOT_SID` 即**不等启动/Trust** 执行：
   ```text
   sched plan init --project <P> --plan <PLAN> (--root-session <ROOT_SID> | --spawn-root --profile <PROFILE>) --launcher <MAIN_SID> --goal <G> --facts "<F>" --json
   ```
   临时拉起会话禁传初始 `prompt`（防启动竞态锁默认模型）；须空启动，确认模型/footer 就绪再 `send_session`。
-- `plan init` 硬门禁：非空 `--facts`、拒 JSON 数组；六字段 `--scope`/`--non-goals`/`--constraints`/`--decisions`/`--facts`/`--blockers` 可重复。`--facts` 须写可执行事实：目标/非秘密入口、基线/候选产物、3–5 必读文件/章节、禁搜目录/网段；禁 `--allow-empty-facts`/宽泛目录清单。
+- `plan init` 硬门禁：非空 `--facts`、拒 JSON 数组；六字段 `--scope`/`--non-goals`/`--constraints`/`--decisions`/`--facts`/`--blockers` 可重复。`--facts` 仅保留高信噪比项目事实、验收基线与导航指针：目标/非秘密入口、基线/候选产物、3–5 必读文件/章节、禁搜目录/网段；禁 `--allow-empty-facts`/宽泛目录清单。
 - **验收规范冻结与防诱导**：边界/判据明确的任务，`plan init` 前冻结验收规范写入 `--facts`；含“阶段 1 全仓盘点/测试基线审查”或重度探索调研，Brief 与 `facts` 须显式指明只读 Worker 执行，禁写“以 ROOT 只读核查为准”等诱导 ROOT 全仓扫描的措辞。
 - **规模与合入统筹**：预计超过 30 个任务的跨阶段工程按独立可验收里程碑拆 2–3 个波次计划，避免账本与状态索引膨胀；同仓多 writable 计划须错峰合入（独立 worktree 开发可并行、合入主干串行，统筹放行顺序，避免并发推进 `origin/main` 触发中间集成返工）。
 - **会话绑定与孤儿补救**：`--root-session`/`--launcher` 必用精确会话 ID，主控必填自身 ID（或即时 `sched plan set-launcher --project <P> --plan <PLAN> --launcher <MAIN_SID>`）；仅 `sched plan init` 成功后进入 `ACTIVE` 巡检与单跳告警（`spawned_by` 不自动唤醒上级；建账失败即停，不作 ROOT）。未纳管 ROOT 继续调度时用真实 `ROOT_SID`/`--launcher` 补 `sched plan init`，否则定位 ROOT 并按普通会话明确看守人。
 - **调度器只告警、主控管 ROOT `waiting`**：`ROOT_INPUT_REQUIRED` 单跳通知（`alert_only_not_stopped`），禁代点/自动扩权；主控只处理 ROOT 自身弹窗，不越级代点 Worker（归各自 ROOT），放行按 `SKILL.md`。
-- **原生派单与信息边界**：受支持工具走 `sched task submit` 原生派单，禁 `agent-manager spawn` 绕过，未接入按阻塞上报；`plan init` 前以 `sched task submit --help` 核实参数，完整命令写入 `--facts` 与项目入口卡；禁 ROOT 翻调度器源码/收尾产物。
+- **原生派单与信息边界**：受支持工具走 `sched task submit` 原生派单，禁 `agent-manager spawn` 绕过，未接入按阻塞上报；`plan init` 前以 `sched task submit --help` 核实参数；`--facts` 仅保留高信噪比项目事实、验收基线与导航指针；禁 ROOT 翻调度器源码/收尾产物。
 - **ROOT 重建与偏航止损**：ROOT 准备期严重偏航/上下文膨胀，或主控重构入口卡，须归档清旧计划与旧 ROOT 后新建干净 ROOT，禁旧会话打补丁续跑。ROOT working 循环偏航且排队消息未消费，主控即 mid-turn steer（不可用先中断当前回合再投递）。**`PLAN_ROOT_PREP_TIMEOUT`**：`read_session` 核对，若 ROOT 仍读文档未写 `BODY.md`，即 mid-turn steer 叫停，本回合写出最小 `BODY.md` 并 `sched task submit` 或 `sched plan request-input`。
 - **重开 `CLOSED`**：依次 `sched plan reopen --project <P> --plan <PLAN>` → `archive_session(..., archived=false)` + `revive_session(...)` → `send_session(...)`；禁 ROOT 复活后自行 reopen，防 `CLOSED+alive` 过渡态。
 - **计划告警核查**：`PLAN_CLOSEOUT_PENDING` 先核查是否属合法外部等待，属实则通知 ROOT 执行 `sched plan wait-external --project <P> --plan <PLAN> --reason "<具体原因>"` 登记（停泊与 ROOT 保留按 `references/closeout.md`），否则督促 ROOT 立即收尾关单，不越权代关单。`PLAN_ROOT_STAGNANT` 只告警不停机，底座已豁免调度器托管在途/等待态（`SPAWNING`、`READY_CHECK`、`SENDING`、`WAIT_QUOTA` 等；全终态待关单归 `PLAN_CLOSEOUT_PENDING`）：按载荷定向核查 `stagnant_reason="zero_task_root_idle"` 核对 ROOT 最终输出并决定派单或立即关单；有 `intervention_tasks`/`intervention_task_count`/`intervention_task_summary` 则排查指向任务并唤醒或介入；准确区分 `AWAITING_ACCEPTANCE`、`BLOCKED`、`TRUST_REQUIRED`、`QUOTA_STOPPED`，禁被动空等。`PLAN_REWORK_CHURN` 为 `alert_only_not_stopped` 软预警（不等同 `REWORK_CIRCUIT_OPEN` 硬熔断）：核查任务代次及同词干子任务列表，确认是否重复重开或探针堆叠，仅做一次定向纠偏，要求 ROOT 暂停相关派发、离线诊断或修复公共入口，不强杀正常会话，也不连续新建同前缀/版本后缀任务掩盖重试。
