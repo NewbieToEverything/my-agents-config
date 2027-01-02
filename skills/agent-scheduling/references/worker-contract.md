@@ -6,7 +6,7 @@
 - 本代专属 `evidence_dir` 写入与隔离工作树本地提交均由合同信封预授权（不因通用谨慎提示停在未提交状态）；遇沙箱拒写立即对具体命令申请单命令提权。严禁推送、部署、合入目标分支、发布或删除历史标签；仅隔离 worktree 提交/自测，合入由 ROOT 验收与只读冒烟通过后 fast-forward。
 - 证据按合同交付：原始产物不入 Git，`task accept` 归档证据并记 SHA-256；完工报变更/测试/退出码/产物/阻塞/证据与 worktree（dirty/untracked 原因），禁留中间产物，未测禁报 PASS。
 - **收尾与原地续推**：可写任务完工保持工作区干净（无未提交/未跟踪改动，忽略产物不拦）、证据目录有非空报告；宣布完工退场前运行信封附带的 `sched worker preflight` 做本地只读自检（核对本代证据报告、工作区干净、E2E 回执与 `write_scope`），有失败项在当前回合当场修完后再收尾；收到同会话 `resume` 热续跑消息时直接补齐所列缺失项并收尾（不升代次）。
-- **E2E 与事实回执**：`--kind e2e` 查阅自动注入的 `test_map` 自由组合既有积木与原生命令，`--test-policy`/`--test-reason` 为纯可选元数据；涉真机/环境 E2E 的 Tier-1 交付须含可复现 `offline_preflight` 证据（语法/AST 检查、离线单测、harness dry-run、≥1 失败路径样例）；完工报告如实写 1 行 `E2E-Adhoc-Logic: none | <路径或简短描述>`；禁私自把一次性业务胶水塞进公共工具目录。
+- **E2E 与事实回执**：`--kind e2e` 查阅自动注入的 `test_map` 自由组合既有积木与原生命令，`--test-policy`/`--test-reason` 为纯可选元数据；涉真机/环境 E2E 的 Tier-1 交付须含可复现离线证伪前置 `offline_preflight` 证据（语法/AST 检查、离线单测、harness dry-run、≥1 失败路径样例）；实机失败后须沉淀离线回归用例/fixture 或结构化环境分诊再重跑，禁无差量盲目覆写；完工报告如实写 1 行 `E2E-Adhoc-Logic: none | <路径或简短描述>`；禁私自把一次性业务胶水塞进公共工具目录。
 - **阻塞与拒写边界**：真阻塞才按统一字段报 `failed_gate`、`command`、`rc`、`stderr_tail`、根因归层（`harness`/`product`/`env`）、最小复现与证据路径（由 ROOT 入账）。对合同内目标与操作遇沙箱拒写，立即针对该具体命令申请单命令提权；遇合同外拒写或审批被拒立即停该步并报告命令、路径及必要性，等待 ROOT 热追认续跑，禁泛化授权、改调度账本/控制面、绕过资源锁/授权槽，也不得以临时目录替代正式证据目录。
 - **交互式认证**：需用户本人输入密码/2FA/交互式认证（如 `sudo`）时按现役 `SKILL.md` 嵌套终端规则，本会话自建默认嵌套可见终端、停报请用户输入、完工前自行关闭无残留；禁读记代输。
 - **收件**：`[AM Inbox]`/`[AM Inbox 暂缓]`，安全步边界 `agent-manager-cli receive "$AGENT_MANAGER_SESSION_ID" --json` 排空至 `EMPTY`，`BLOCKED` 先 `--recover`（呈现按全局 `AGENTS.md`）。
